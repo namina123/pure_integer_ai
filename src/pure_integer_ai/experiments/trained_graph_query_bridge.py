@@ -1252,6 +1252,9 @@ class TrainedGraphQueryBridge:
             operation_program_graph_database: str | Path | None = None,
             operation_request_graph_database: str | Path | None = None,
             operation_output_graph_database: str | Path | None = None,
+            operation_result_graph_database: str | Path | None = None,
+            operation_goal_graph_database: str | Path | None = None,
+            property_question_graph_database: str | Path | None = None,
             event_time_generation_binding_overlay: str | Path | None = None,
             revision_cue_graph_database: str | Path | None = None,
             surface_artifact_database: str | Path | None = None,
@@ -1378,7 +1381,21 @@ class TrainedGraphQueryBridge:
         )
         self.operation_request_frames = (() if operation_request_graph_database is None
             else read_operation_request_graph(operation_request_graph_database))
+        self.operation_result_modes = {}
+        if operation_result_graph_database is not None:
+            from pure_integer_ai.experiments.operation_result import read_modes
+            from pure_integer_ai.cognition.understanding.query_operation_requests import OperationRequestFrame
+            self.operation_result_modes = read_modes(operation_result_graph_database,
+                self.operation_request_frames, self.operation_program_witnesses)
+            self.operation_request_frames += tuple(OperationRequestFrame.from_stable_key(key)
+                                                   for key in self.operation_result_modes)
         validate_operation_request_frames(self.operation_request_frames, self.operation_program_witnesses)
+        self.operation_goal_graph = None
+        if operation_goal_graph_database is not None:
+            from pure_integer_ai.experiments.operation_goal_runtime import read_goal_graph
+            self.operation_goal_graph = read_goal_graph(
+                operation_goal_graph_database, self.operation_request_frames, self.operation_result_modes)
+        self._goal_reading = None
         for frame in self.operation_request_frames:
             if frame.operation_key in operation_modes and operation_modes[frame.operation_key] != MODE_OPERATION_GENERAL:
                 raise ValueError("request frame has a competing pair-query operation interface")
@@ -1528,6 +1545,12 @@ class TrainedGraphQueryBridge:
             self.kdconv_runtime = None
             kdconv_facts = ()
         self.kdconv_facts = tuple(kdconv_facts)
+        self.property_question_graph = None
+        if property_question_graph_database is not None:
+            from pure_integer_ai.experiments.trained_property_question_graph import read_property_question_graph
+            if self.kdconv_runtime is None:
+                raise ValueError("property questions require a trained property Core")
+            self.property_question_graph = read_property_question_graph(property_question_graph_database)
         self._diagnostic_stage(f"kdconv_ready:{len(self.kdconv_facts)}")
         self._semantic_input_views = tuple(semantic_input_views)
         # The carrier bridge is an optional extension of a trained model.  It
@@ -1586,6 +1609,11 @@ class TrainedGraphQueryBridge:
                     session_id=session_id,
                     input_projector=self.input_projector,
                 )
+                if self.property_question_graph is not None and self.property_question_graph.topic_grammar is not None:
+                    from functools import partial
+                    from pure_integer_ai.experiments.trained_property_topic import topic_hypothesis
+                    self.memory.user_topic_hypothesis = partial(
+                        topic_hypothesis, self.property_question_graph.topic_grammar, self.kdconv_runtime)
         self._diagnostic_stage("memory_ready")
         self.filler_edges: dict[tuple[int, ...], tuple[ActiveRelationSurface, ...]] = {}
         for fact in facts:
@@ -2097,6 +2125,10 @@ class TrainedGraphQueryBridge:
         # 同时出现在开放语法跨度中，也不能因此重开上一轮回答的角色。
         reference_context_required = extended_reference_context_required(
             input_structure, self.relation_question_frames)
+        property_context_required = bool(
+            getattr(self, "property_question_graph", None) is not None
+            and self._restored_factual_topic_keys and self._input_observation_ref is not None
+            and getattr(self, "_user_property_topic", None) is None)
         has_closed_relation = any(
             item.state == STRUCTURE_CLOSED
             and item.required_open == 0
@@ -2104,7 +2136,7 @@ class TrainedGraphQueryBridge:
             and item.predicate_coverage == 1
             for item in input_structure.relation_candidates)
         context_depth_limit = 1
-        if not reference_context_required and (
+        if not (reference_context_required or property_context_required) and (
                 input_structure.relation_question_bindings
                 or has_closed_relation):
             context_depth_limit = 0
@@ -2116,8 +2148,11 @@ class TrainedGraphQueryBridge:
             # routes still select any directly evidenced prior hypothesis;
             # unrelated historical context edges must not expand recursively.
             context_depth_limit=context_depth_limit,
-            recall_delivered_outputs=reference_context_required,
+            recall_delivered_outputs=reference_context_required or property_context_required,
         )
+        user_topic = getattr(self, "_user_property_topic", None)
+        if user_topic is not None:
+            selected = _merge_memory_active_structures(selected, user_topic)
         # Open predicate-covered relations may produce category-6/7 Memory
         # topic routes for bounded recall, but they are not active discourse
         # topics until the current typed relation is genuinely closed. Keep
@@ -3139,6 +3174,35 @@ class TrainedGraphQueryBridge:
                     matches.add(binding)
         return tuple(sorted(matches, key=lambda item: item.stable_key()))
 
+    def _apply_trained_property_question(self, structure, request, *, topic=()):
+        from pure_integer_ai.experiments.trained_property_question_graph import (
+            property_input_view, select_property_fact,
+        )
+        selected = select_property_fact(self.kdconv_runtime, request, topic)
+        if selected is None:
+            return structure
+        if selected.proposition.stable_key() not in self.kdconv_fact_index:
+            self._register_kdconv_facts((selected,))
+        view = property_input_view(structure, self.input_projector, selected, request)
+        self._kdconv_query_propositions = {selected.proposition.stable_key()}
+        if topic:
+            self._restored_factual_topic_keys = (topic,)
+        return view
+
+    def _restore_user_property_topic(self, structure, request, grammar):
+        if grammar is None or self._input_observation_ref is None:
+            return structure
+        from pure_integer_ai.experiments.trained_property_topic import recover_topic
+
+        recovered = recover_topic(self.memory, self._input_observation_ref, grammar)
+        if recovered is None:
+            return structure
+        topic, dependencies = recovered
+        result = self._apply_trained_property_question(structure, request, topic=topic)
+        if result is not structure:
+            self._user_property_topic = dependencies
+        return result
+
     def _augment_kdconv_input(
             self, input_structure: QueryInputStructure,
             ) -> QueryInputStructure:
@@ -3148,6 +3212,15 @@ class TrainedGraphQueryBridge:
         展开后绑定，不依赖 successor/raw surface 回放。
         """
         self._kdconv_query_propositions = set()
+        graph = getattr(self, "property_question_graph", None)
+        if graph is not None:
+            from pure_integer_ai.experiments.trained_property_question_graph import matching_subjects, without_property_facts
+            values = input_structure.token_values
+            base = without_property_facts(input_structure, self.kdconv_fact_index)
+            request = graph.match(values, matching_subjects(self.kdconv_runtime, values))
+            if request is None or not request.subject:
+                return base
+            return self._apply_trained_property_question(base, request)
         if self.kdconv_runtime is not None and self.kdconv_runtime._lazy:
             before = len(self.kdconv_fact_index)
             self._activate_kdconv_facts(input_structure.token_values)
@@ -3445,11 +3518,32 @@ class TrainedGraphQueryBridge:
             return input_structure
         if self.memory is None:
             return input_structure
+        property_request = None
+        graph = getattr(self, "property_question_graph", None)
+        if graph is not None:
+            from pure_integer_ai.experiments.trained_property_question_graph import matching_subjects
+            values = input_structure.token_values
+            if (self._kdconv_query_propositions or input_structure.operation_keys
+                    or input_structure.assertion_scope_bindings or input_structure.graph_object_keys
+                    or matching_subjects(self.kdconv_runtime, values)):
+                return input_structure
+            property_request = graph.match(values, ())
+            if property_request is None or property_request.subject:
+                return input_structure
         # The same canonical topic binding is needed before Memory.append as
         # it is during query().  Before append there is no current Observation
         # ref yet, so follow only the latest delivered Observation edge; this
         # keeps O/H/E and QueryState on one integer structure identity.
-        if self._input_observation_ref is None:
+        if property_request is not None:
+            from pure_integer_ai.cognition.shared.memory_record_identity import observation_reference_source
+            current = self._input_observation_ref
+            before = (self.memory._next_turn_seq if current is None
+                      else observation_reference_source(current).document_id)
+            observation_refs = tuple(ref for ref in self.memory._preceding_response_refs()
+                                     if observation_reference_source(ref).document_id == before - 1)
+            if not observation_refs:
+                return self._restore_user_property_topic(input_structure, property_request, graph.topic_grammar)
+        elif self._input_observation_ref is None:
             observation_refs = self.memory._preceding_response_refs()
             if not observation_refs:
                 return input_structure
@@ -3463,6 +3557,8 @@ class TrainedGraphQueryBridge:
             if isinstance(item, DeliveredFactualResponseContext)
         )
         if not contexts or self.kdconv_runtime is None:
+            if property_request is not None:
+                return self._restore_user_property_topic(input_structure, property_request, graph.topic_grammar)
             return input_structure
         subject_role = (91630, 1)
         def is_subject(identity: ObjectIdentity) -> bool:
@@ -3477,6 +3573,8 @@ class TrainedGraphQueryBridge:
         if len(topics) != 1:
             return input_structure
         topic = next(iter(topics))
+        if property_request is not None:
+            return self._apply_trained_property_question(input_structure, property_request, topic=topic)
         # A complete attribute cue for the linked topic outranks an entity
         # name that is only a proper subspan of that cue.  For example, the
         # graph contains an entity named ``time`` as well as the prior
@@ -4816,15 +4914,27 @@ class TrainedGraphQueryBridge:
             discourse_gaps=gaps,
         )
 
-    def _attach_operation_request_binding(self, structure):
+    def _attach_operation_request_binding(self, structure, *, allow_goal=False, observation=None):
         """独立请求变量只来自冷训练图；完整 request 只保留 reader scope。"""
-        from pure_integer_ai.cognition.understanding.query_operation_requests import attach_operation_request
+        from pure_integer_ai.cognition.understanding.query_operation_requests import (
+            attach_operation_request, operation_request_input_view,
+        )
+        graph = getattr(self, "operation_goal_graph", None)
+        if any(request.syntax for request in structure.operation_request_bindings):
+            if graph is None or allow_goal:
+                raise ValueError("composed request must be reprojected at the natural entry")
+            return operation_request_input_view(structure)
         prepared = attach_operation_request(self.operation_request_frames, structure)
+        if allow_goal and graph is not None and not prepared.operation_request_bindings:
+            prepared, goal = graph.project(prepared, self.memory, observation)
+            if observation is not None:
+                self._goal_reading = goal
+            if goal is not None:
+                return operation_request_input_view(prepared)
         # A request frame is already a complete input contract.  Apply its
         # reader-only view even when no output-obligation graph is mounted;
         # otherwise ordinary open-role projections from the same surface can
         # leave unrelated frontier work and block the operation proof gate.
-        from pure_integer_ai.cognition.understanding.query_operation_requests import operation_request_input_view
         from pure_integer_ai.cognition.understanding.query_operation_request_scope import pending_operation_request_input_view
         return pending_operation_request_input_view(
             self.operation_request_frames, operation_request_input_view(prepared))
@@ -4911,7 +5021,7 @@ class TrainedGraphQueryBridge:
         structure = attach_assertion_scope_frames(self.assertion_scope_frames, structure)
         # Complete trained requests own their exact reader scope before a
         # local WH parse can discard readers belonging to another predicate.
-        structure = self._attach_operation_request_binding(structure)
+        structure = self._attach_operation_request_binding(structure, allow_goal=True)
         structure = self._filter_relation_question_open_scope(structure)
         from pure_integer_ai.cognition.understanding.query_anaphoric_slot_scope import attach_anaphoric_slot_syntax
         structure = attach_anaphoric_slot_syntax(
@@ -5069,6 +5179,7 @@ class TrainedGraphQueryBridge:
                for value in (max_nodes, max_edges, max_reads)):
             raise ValueError("query budgets must be positive strict integers")
         self._pending_response_delivery = None
+        self._goal_reading = None
         self._input_dialogue_act_match = None
         self._slot_question_core_roots: frozenset[tuple[int, ...]] = frozenset()
         self._partial_property_core_roots: frozenset[tuple[int, ...]] = frozenset()
@@ -5090,6 +5201,7 @@ class TrainedGraphQueryBridge:
         self._event_time_query_frame_keys = frozenset()
         self._event_time_query_edge_keys = frozenset()
         self._restored_factual_topic_keys = ()
+        self._user_property_topic = None
         self._fact_query_operations = ()
         self._dynamic_slot_question_roles = ()
         self._dynamic_slot_query_blocked = False
@@ -5130,6 +5242,7 @@ class TrainedGraphQueryBridge:
         self._generic_graph_input_keys = self._validated_generic_graph_inputs(
             graph_object_keys, known_graph_keys)
         known_graph_keys.update(self._generic_graph_input_keys)
+        supplied_goal = ()
         if artifact_input is None:
             if surface is None:
                 if not graph_object_keys:
@@ -5153,6 +5266,13 @@ class TrainedGraphQueryBridge:
                     input_structure = self._augment_kdconv_input(input_structure)
                 elif input_structure.token_values != surface_values:
                     raise ValueError("input_structure 与 query surface 整数不一致")
+                elif any(request.syntax for request in input_structure.operation_request_bindings):
+                    supplied_goal = input_structure.operation_request_bindings
+                    input_structure = self._augment_kdconv_input(self.input_projector.project(surface_values))
+                elif (getattr(self, "property_question_graph", None) is not None
+                      and any(item.proposition_key in self.kdconv_fact_index
+                              for item in input_structure.relation_candidates)):
+                    input_structure = self._augment_kdconv_input(self.input_projector.project(surface_values))
                 else:
                     # The caller may have prepared the graph-augmented structure
                     # for Memory intake.  Reconstruct only the proposition set
@@ -5170,7 +5290,10 @@ class TrainedGraphQueryBridge:
             # 直接 query 与 prepare 后 query 在绑定问式前消费同一聚合视图。
             input_structure = self._aggregate_input_provenance(input_structure)
             input_structure = attach_assertion_scope_frames(self.assertion_scope_frames, input_structure)
-            input_structure = self._attach_operation_request_binding(input_structure)
+            input_structure = self._attach_operation_request_binding(
+                input_structure, allow_goal=True, observation=input_observation_ref)
+            if supplied_goal and supplied_goal != input_structure.operation_request_bindings:
+                raise ValueError("supplied goal differs from current graph, spans or delivered context")
             input_structure = self._filter_relation_question_open_scope(input_structure)
             input_structure = self._attach_relation_question_binding(
                 input_structure)
@@ -5248,6 +5371,12 @@ class TrainedGraphQueryBridge:
         operation_program_route = (
             len(input_structure.operation_keys) == 1
             and input_structure.operation_keys[0] in operation_program_keys)
+        result_mode = (self.operation_result_modes.get(input_structure.operation_request_bindings[0].frame_key)
+                       if operation_program_route and len(input_structure.operation_request_bindings) == 1 else None)
+        if (self.operation_goal_graph is not None and self._goal_reading is None
+                and input_structure.operation_request_bindings and input_observation_ref is not None):
+            from pure_integer_ai.experiments.operation_goal_runtime import exact_focus
+            self._goal_reading = exact_focus(input_structure)
         if (len(input_structure.relation_question_bindings) == 1
                 and not input_structure.discourse_compositions):
             binding = input_structure.relation_question_bindings[0]
@@ -6686,13 +6815,16 @@ class TrainedGraphQueryBridge:
                         in scope_conjunction_bindings],
                 }
         operation_unknown_execution = None
+        result_response = None
         if operation_program_route:
             from pure_integer_ai.experiments.operation_program_query import (
                 consume_operation_program, operation_plan_matches,
             )
             from pure_integer_ai.experiments.operation_program_generation import generate_operation_response
-            state, operation_execution = consume_operation_program(
-                self.core_runtime, self.operation_program_witnesses, input_structure, state)
+            operation_execution = None
+            if result_mode is None or result_mode.kind == 1:
+                state, operation_execution = consume_operation_program(
+                    self.core_runtime, self.operation_program_witnesses, input_structure, state)
             if input_structure.operation_request_bindings:
                 from pure_integer_ai.experiments.operation_request_consumer import close_operation_request_selection
                 state = close_operation_request_selection(self, input_structure, state, operation_execution,
@@ -6715,11 +6847,17 @@ class TrainedGraphQueryBridge:
                     memory_hypotheses=self._memory_hypotheses,
                     current_observation_key=(() if self._input_observation_ref is None else
                                              self._input_observation_ref.stable_key()))
-            state, response_plan, generation = generate_operation_response(
-                self.core_runtime, self.surface_generator, operation_execution, state,
-                output_witnesses=self.operation_output_witnesses, output_proof=operation_output_proof,
-                output_programs=self.operation_program_witnesses)
-            if not operation_plan_matches(operation_execution, response_plan):
+            if result_mode is None:
+                state, response_plan, generation = generate_operation_response(
+                    self.core_runtime, self.surface_generator, operation_execution, state,
+                    output_witnesses=self.operation_output_witnesses, output_proof=operation_output_proof,
+                    output_programs=self.operation_program_witnesses)
+            else:
+                from pure_integer_ai.experiments.operation_result import build_result
+                result_state, result_response, result_generation = build_result(
+                    self, result_mode, input_structure, state, operation_execution,
+                    logical_conflict=expander.operation_logical_conflict)
+            if result_mode is None and not operation_plan_matches(operation_execution, response_plan):
                 response_plan, generation = None, None
                 state = state.with_(termination=(state.termination if state.termination in {
                     TERMINATION_BUDGET_EXHAUSTED, TERMINATION_CLARIFY_CONFLICT}
@@ -6728,13 +6866,15 @@ class TrainedGraphQueryBridge:
                     required_slots_open=(state.required_slots_open
                         if state.termination == TERMINATION_CLARIFY_CONFLICT
                         else max(1, state.required_slots_open)))
-            else:
+            elif result_mode is None:
                 tracer.record(state, TERMINATION_ANSWER_CLOSED)
-            from pure_integer_ai.experiments.operation_unknown_response import generate_unknown_operation_responses
-            unknown_responses = generate_unknown_operation_responses(
-                self.surface_generator, operation_execution, state, input_structure,
-                expander.generic_hypotheses, tuple(expander.generic_response_nodes.values()),
-                self._input_observation_ref, request_hypotheses=self._memory_hypotheses)
+            unknown_responses = ()
+            if result_mode is None:
+                from pure_integer_ai.experiments.operation_unknown_response import generate_unknown_operation_responses
+                unknown_responses = generate_unknown_operation_responses(
+                    self.surface_generator, operation_execution, state, input_structure,
+                    expander.generic_hypotheses, tuple(expander.generic_response_nodes.values()),
+                    self._input_observation_ref, request_hypotheses=self._memory_hypotheses)
             if len(unknown_responses) == 1:
                 expander.generic_response_generations = unknown_responses
                 operation_unknown_execution = operation_execution
@@ -6754,7 +6894,11 @@ class TrainedGraphQueryBridge:
         if (response_plan is not None and response_plan.claim_refs
                 and state.termination == TERMINATION_ANSWER_CLOSED
                 and self._input_observation_ref is not None):
-            claim_keys = tuple(item.stable_key() for item in response_plan.claim_refs)
+            # Claim identities are canonicalized; slot ranges retain the delivered order.
+            claim_keys = tuple(claim for claim, _, _ in sorted(
+                response_plan.claim_slot_ranges, key=lambda item: item[1]))
+            if not claim_keys:
+                claim_keys = tuple(item.stable_key() for item in response_plan.claim_refs)
             claim_input_hypotheses = ()
             if self.memory is not None:
                 claim_input_hypotheses = resolve_factual_claim_input_hypotheses(
@@ -7085,7 +7229,11 @@ class TrainedGraphQueryBridge:
                     required_slots_open=max(1, state.required_slots_open),
                 )
                 tracer.record(state, TERMINATION_NO_FRONTIER)
-        if operation_program_route:
+        if result_response is not None:
+            state, response_plan, generation = result_state, result_response.response_plan, result_generation
+            self._pending_response_delivery = (state, result_response)
+            tracer.record(state, state.termination)
+        elif operation_program_route and result_mode is None:
             # All later open/generic recovery paths remain subject to the same
             # semantic program. They cannot bypass a rejected factual Plan.
             from pure_integer_ai.experiments.operation_unknown_response import unknown_operation_plan_allowed
@@ -7239,10 +7387,17 @@ class TrainedGraphQueryBridge:
             raise ValueError("宿主送出的不是当前唯一 ResponsePlan")
         if isinstance(generation, FactualResponseGeneration):
             receipt = record_factual_response_delivery(
-                self.memory, state, generation)
+                self.memory, state, generation, goal=self._goal_reading)
         elif isinstance(generation, GenericResponseGeneration):
+            goal = self._goal_reading
+            if goal is not None and not generation.result_proof and (
+                    goal.binding() is not None or state.termination not in (
+                        TERMINATION_CLARIFY_MISSING_BINDING, TERMINATION_DIALOGUE_UNKNOWN,
+                        TERMINATION_CLARIFY_CONFLICT,
+                    )):
+                goal = None
             receipt = record_generic_response_delivery(
-                self.memory, state, generation)
+                self.memory, state, generation, goal=goal)
         else:
             receipt = record_open_response_delivery(
                 self.memory, state, generation, tuple(map(ord, surface)))
@@ -8176,6 +8331,8 @@ _TERMINATION_NAMES = {
     6: "CYCLE_GUARD",
     7: "MARGINAL_CONVERGED",
     TERMINATION_DIALOGUE_UNKNOWN: "DIALOGUE_UNKNOWN",
+    9: "OPERATION_RESULT",
+    10: "REQUEST_CANCELLED",
 }
 
 

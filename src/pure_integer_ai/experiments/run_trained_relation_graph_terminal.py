@@ -256,6 +256,9 @@ def run_trained_relation_graph_terminal(
         operation_program_graph_database: str | Path | None = None,
         operation_request_graph_database: str | Path | None = None,
         operation_output_graph_database: str | Path | None = None,
+        operation_result_graph_database: str | Path | None = None,
+        operation_goal_graph_database: str | Path | None = None,
+        property_question_graph_database: str | Path | None = None,
         revision_cue_graph_database: str | Path | None = None,
         sequence_graph_database: str | Path | None = None,
         native_composition_graph_database: str | Path | None = None,
@@ -380,6 +383,9 @@ def run_trained_relation_graph_terminal(
                 operation_program_graph_database=operation_program_graph_database,
                 operation_request_graph_database=operation_request_graph_database,
                 operation_output_graph_database=operation_output_graph_database,
+                operation_result_graph_database=operation_result_graph_database,
+                operation_goal_graph_database=operation_goal_graph_database,
+                property_question_graph_database=property_question_graph_database,
                 revision_cue_graph_database=revision_cue_graph_database,
                 successor_evidence=False,
             )
@@ -858,11 +864,15 @@ def main(argv: list[str] | None = None) -> int:
         input_discourse_conjunction_graph_database = optional_entry(
             "input_discourse_conjunction_graph")
         relation_question_graph_database = optional_entry("relation_question_graph")
+        assertion_scope_graph_database = optional_entry("assertion_scope_graph")
         relation_composition_graph_database = optional_entry(
             "relation_composition_graph")
         operation_program_graph_database = optional_entry("operation_program_graph")
         operation_request_graph_database = optional_entry("operation_request_graph")
         operation_output_graph_database = optional_entry("operation_output_graph")
+        operation_result_graph_database = optional_entry("operation_result_graph")
+        operation_goal_graph_database = optional_entry("operation_goal_graph")
+        property_question_graph_database = optional_entry("property_question_graph")
         revision_cue_graph_database = optional_entry("revision_cue_graph")
         sequence_graph_database = optional_entry("sequence_graph")
         native_composition_graph_database = optional_entry(
@@ -883,10 +893,14 @@ def main(argv: list[str] | None = None) -> int:
         input_discourse_operation_graph_database=input_discourse_operation_graph_database,
         input_discourse_conjunction_graph_database=input_discourse_conjunction_graph_database,
         relation_question_graph_database=relation_question_graph_database,
+        assertion_scope_graph_database=assertion_scope_graph_database,
         relation_composition_graph_database=relation_composition_graph_database,
         operation_program_graph_database=operation_program_graph_database,
         operation_request_graph_database=operation_request_graph_database,
         operation_output_graph_database=operation_output_graph_database,
+        operation_result_graph_database=operation_result_graph_database,
+        operation_goal_graph_database=operation_goal_graph_database,
+        property_question_graph_database=property_question_graph_database,
         revision_cue_graph_database=revision_cue_graph_database,
         sequence_graph_database=sequence_graph_database,
         native_composition_graph_database=native_composition_graph_database,

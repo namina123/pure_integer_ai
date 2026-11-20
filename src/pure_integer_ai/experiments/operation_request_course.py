@@ -6,6 +6,7 @@ from pathlib import Path
 
 from pure_integer_ai.cognition.shared.identity import GLOBAL_OWNER_SCOPE, SourceRef
 from pure_integer_ai.cognition.understanding.query_operation_requests import FRAME, OperationRequestFrame
+from pure_integer_ai.cognition.understanding.operation_request_composition import require_request_composition_parents
 from pure_integer_ai.experiments.operation_fact_source import verify_operation_fact_source
 from pure_integer_ai.experiments.ph2_authored_relation_compile import authored_relation_identity, authored_relation_role_identity
 from pure_integer_ai.experiments.ph2_dataset_contract import (
@@ -117,6 +118,7 @@ def materialize_operation_request_graph(frames, database):
         raise ValueError("operation request graph needs a new explicit K database")
     if type(frames) is not tuple or not frames or len(set(frames)) != len(frames):
         raise ValueError("operation request graph needs unique licensed frames")
+    require_request_composition_parents(frames)
     backend = SQLiteBackend(str(target))
     try:
         _register(backend)
@@ -149,6 +151,8 @@ def read_operation_request_graph(database):
                     or tuple(part["ordinal"] for part in members) != tuple(range(len(members)))):
                 raise ValueError("request graph full frame identity drifted")
             result.append(OperationRequestFrame.from_stable_key(key))
-        return tuple(sorted(result, key=lambda item: item.stable_key()))
+        result = tuple(sorted(result, key=lambda item: item.stable_key()))
+        require_request_composition_parents(result)
+        return result
     finally:
         backend.close()

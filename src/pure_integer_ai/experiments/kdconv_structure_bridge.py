@@ -272,13 +272,20 @@ class KdConvStructureRuntime:
     """把 sidecar 结构接入当前 GraphOntology；不读取课程正文。"""
 
     def __init__(self, context, course_path: str | Path | None = None, *,
-                 materialize: bool = True):
+                 materialize: bool = True,
+                 course_rows: tuple[KdConvStructure, ...] | None = None):
+        if course_rows is not None and (course_path is not None or not materialize
+                or not course_rows or any(not isinstance(row, KdConvStructure) for row in course_rows)
+                or len({row.semantic_key for row in course_rows}) != len(course_rows)):
+            raise ValueError("expected unique typed training rows for materialization")
         self.context = context
         self._lazy = not materialize and course_path is None
         self.course_path = (None if course_path is None
                             else Path(course_path).resolve())
         _register_tables(context.backend)
-        if self.course_path is not None:
+        if course_rows is not None:
+            self.rows = tuple(sorted(course_rows, key=lambda row: row.semantic_key))
+        elif self.course_path is not None:
             self.rows = read_kdconv_structure_course(self.course_path)
         elif self._lazy:
             # 发布模型只恢复整数 subject posting；完整事实在 QueryState

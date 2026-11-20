@@ -433,6 +433,7 @@ class _DialogueObservationParser:
     # remains accepted for replay of older sessions and is normalized below.
     context_refs: tuple[MemoryLinkedRef | MemoryObjectRef, ...] = ()
     input_structure: QueryInputStructure | None = None
+    topic_hypothesis: Callable[[QueryInputStructure | None, SourceRef], HypothesisIntakeDraft | None] | None = None
 
     def __post_init__(self) -> None:
         if type(self.stance) is not int or self.stance not in {
@@ -683,6 +684,11 @@ class _DialogueObservationParser:
             input_structure, MemoryLinkedRef.object(context))
             if input_structure is not None else
             (MemoryLinkedRef.object(context),))
+        hypotheses = self._hypotheses(source, input_structure=input_structure)
+        if self.topic_hypothesis is not None:
+            topic = self.topic_hypothesis(input_structure, source.source)
+            if topic is not None:
+                hypotheses = (*hypotheses, topic)
         return ObservationIntakeDraft(
             (_DIALOGUE_MEMORY_NAMESPACE, source.source.document_id),
             MemoryLinkedRef.object(context),
@@ -690,7 +696,7 @@ class _DialogueObservationParser:
                 *relation_occurrences,
                 *self._context_links(self.context_refs),
             ), key=lambda item: item.stable_key())),
-            hypotheses=self._hypotheses(source, input_structure=input_structure),
+            hypotheses=hypotheses,
         )
 
 
@@ -735,6 +741,7 @@ class TrainedDialogueMemoryGraph:
     __slots__ = (
         "path", "backend", "intake", "owner", "session_id",
         "source_id", "input_projector",
+        "user_topic_hypothesis",
         "_next_turn_seq", "candidate_index", "occurrence_index",
         "_response_episode_hashes", "_response_episode_watermark",
     )
@@ -770,6 +777,7 @@ class TrainedDialogueMemoryGraph:
                 tenant_id, user_id, session_id, VISIBILITY_SESSION)
             self.session_id = session_id
             self.input_projector = input_projector
+            self.user_topic_hypothesis = None
             self.source_id = (
                 Hasher("trained_dialogue_memory.session_source.v1").h63(
                     self.owner.stable_key()) or 1)
@@ -846,7 +854,8 @@ class TrainedDialogueMemoryGraph:
                       self._preceding_response_context_links(
                           history_limit=context_history_limit)
                       if speaker_kind == 1 else (),
-                      input_structure))
+                      input_structure,
+                      self.user_topic_hypothesis if speaker_kind == 1 and stance == EVIDENCE_SUPPORT else None))
         appended, _result = self._append_with_parser(
             surface, speaker_kind=speaker_kind, parser=parser)
         return appended
@@ -1340,6 +1349,46 @@ class TrainedDialogueMemoryGraph:
                 speaker_kind,
             ))
         return tuple(result)
+
+    def preceding_user_observations(
+            self, current: MemoryObjectRef, *, history_turns: int,
+            ) -> tuple[MemoryObjectRef, ...]:
+        """Return declared user observations in a bounded logical window."""
+        if type(history_turns) is not int or not 1 <= history_turns <= _RESPONSE_CONTEXT_HISTORY_LIMIT:
+            raise ValueError("user observation window out of bounds")
+        source = observation_reference_source(current)
+        if (source.owner != self.owner or source.source_id != self.source_id
+                or source.source_kind != _DIALOGUE_MEMORY_SOURCE_KIND):
+            raise ValueError("expected a declared current session Observation")
+        declared = self.intake.require_current_manifest(source)
+        if (current,) != tuple(binding.object_ref for binding in declared.bindings
+                               if binding.binding_kind == INTAKE_DERIVED_OBSERVATION):
+            raise ValueError("current Observation differs from its active manifest")
+        access = self.candidate_index.access
+        events = self.intake.event_log
+        refs = []
+        lower = max(0, source.document_id - 2 * history_turns - 1)
+        for turn in range(source.document_id - 1, lower, -1):
+            prior = SourceRef(source.source_kind, self.source_id, turn, self.owner, source.versions)
+            manifest = self.intake.manifest(prior)
+            if manifest is None:
+                break
+            ref, = (binding.object_ref for binding in manifest.bindings
+                    if binding.binding_kind == INTAKE_DERIVED_OBSERVATION)
+            payload = self._event_payload(events.query(access=access,
+                event_kind=MEMORY_EVENT_OBSERVATION, object_ref=ref), ObservationPayload,
+                label="prior user topic")
+            context = payload.context.value()
+            if (payload.source != prior or not isinstance(context, ObjectIdentity)
+                    or context.object_kind != OBJECT_CONTEXT_SCOPE or context.owner != self.owner
+                    or context.versions != source.versions or len(context.components) != 3
+                    or context.components[:2] != (_DIALOGUE_MEMORY_NAMESPACE, self.session_id)):
+                raise ValueError("topic window crosses Observation source or context")
+            if context.components[2] == 1:
+                refs.append(ref)
+                if len(refs) == history_turns:
+                    break
+        return tuple(sorted(refs, key=MemoryObjectRef.stable_key))
 
     @staticmethod
     def _event_payload(

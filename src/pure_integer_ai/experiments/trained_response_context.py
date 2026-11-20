@@ -594,14 +594,14 @@ def restore_response_contexts(memory, structures) -> tuple[
             )
             result.append(replace(context, role_occurrences=roles))
             continue
-        if proof[0] in {(2,), (3,)}:
+        if proof[0] in {(2,), (3,), (5,)}:
             # Kind 3 is the bounded generic-delivery proof.  Unlike the
             # legacy kind 2 record it carries only source, input Observation,
             # response act and the exact Memory references; the full planner
             # trace is kept in the current query envelope, not recursively in
             # append-only identity storage.
-            if proof[0] == (3,):
-                if len(proof) not in {5, 6}:
+            if proof[0] in {(3,), (5,)}:
+                if len(proof) not in ({7} if proof[0] == (5,) else {5, 6}):
                     raise ValueError("Bounded generic response proof is incomplete")
                 proof_source = SourceRef.from_stable_key(proof[1])
                 input_observation = MemoryObjectRef.from_stable_key(proof[2])
@@ -612,7 +612,7 @@ def restore_response_contexts(memory, structures) -> tuple[
                     object_ref=input_observation,
                 )
                 graph_surfaces = ()
-                if len(proof) == 6:
+                if len(proof) >= 6:
                     slots = unpack_record(proof[5], 2)
                     restored = []
                     for slot in slots:

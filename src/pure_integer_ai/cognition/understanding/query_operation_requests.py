@@ -34,6 +34,7 @@ class OperationRequestFrame:
     # input occurrence order: variable, predicate, semantic role, allowed kinds
     readers: tuple[tuple[int, tuple[int, ...], tuple[int, ...], tuple[int, ...]], ...]
     gaps: tuple[tuple[int, ...], ...]
+    composition_key: tuple[int, ...] = ()
 
     def __post_init__(self):
         for key in (self.operation_key, self.source_identity, self.license_identity):
@@ -57,20 +58,25 @@ class OperationRequestFrame:
             _key(gap, empty=True)
             if len(gap) > 256 or any(value > 0x10FFFF or 0xD800 <= value <= 0xDFFF for value in gap):
                 raise ValueError("request grammar exceeds its Unicode scalar budget")
+        _key(self.composition_key, empty=True)
+        if self.composition_key:
+            from pure_integer_ai.cognition.understanding.operation_request_composition import validate_operation_request_composition
+            validate_operation_request_composition(self)
 
     def stable_key(self):
         """完整来源、reader 与 grammar 均为一等可恢复整数记录。"""
-        return pack_record(FRAME, self.operation_key, self.source.stable_key(), self.source_sha256,
+        fields = (self.operation_key, self.source.stable_key(), self.source_sha256,
             self.source_identity, self.license_identity,
             pack_record(SEQUENCE, *(pack_record(READER, (variable,), predicate, role, kinds)
                                    for variable, predicate, role, kinds in self.readers)),
             pack_record(SEQUENCE, *self.gaps))
+        return pack_record(FRAME, *fields, *((self.composition_key,) if self.composition_key else ()))
 
     @classmethod
     def from_stable_key(cls, key):
         """严格冷恢复完整 frame，不补缺失字段或推断默认语言。"""
         fields = unpack_record(key, FRAME)
-        if len(fields) != 7:
+        if len(fields) not in (7, 8):
             raise ValueError("request frame is truncated")
         readers = []
         for row in unpack_record(fields[5], SEQUENCE):
@@ -79,7 +85,7 @@ class OperationRequestFrame:
                 raise ValueError("request reader is truncated")
             readers.append((parts[0][0], *parts[1:]))
         result = cls(fields[0], SourceRef.from_stable_key(fields[1]), fields[2], fields[3], fields[4],
-                     tuple(readers), unpack_record(fields[6], SEQUENCE))
+                     tuple(readers), unpack_record(fields[6], SEQUENCE), fields[7] if len(fields) == 8 else ())
         if result.stable_key() != key:
             raise ValueError("request frame is not canonical")
         return result
@@ -94,10 +100,12 @@ class InputOperationRequestBinding:
     source_ref: tuple[int, ...]
     # input order: variable, full filler, span ref, all matching projection keys
     readings: tuple[tuple[int, tuple[int, ...], tuple[int, ...], tuple[tuple[int, ...], ...]], ...]
+    syntax: tuple[int, ...] = ()
 
     def __post_init__(self):
         frame = OperationRequestFrame.from_stable_key(self.frame_key)
         _key(self.source_ref)
+        _key(self.syntax, empty=True)
         if (frame.operation_key != self.operation_key or type(self.readings) is not tuple
                 or tuple(row[0] for row in self.readings) != tuple(row[0] for row in frame.readers)):
             raise ValueError("request binding differs from its complete frame")
@@ -111,15 +119,16 @@ class InputOperationRequestBinding:
 
     def stable_key(self):
         """冻结全部当前 variable/span/alias-reader 关系而非 operation 标签。"""
+        readings = pack_record(SEQUENCE, *(pack_record(READING, (variable,), target, span, pack_record(SEQUENCE, *projections))
+                                          for variable, target, span, projections in self.readings))
         return pack_record(BINDING, self.frame_key, self.operation_key, self.source_ref,
-            pack_record(SEQUENCE, *(pack_record(READING, (variable,), target, span, pack_record(SEQUENCE, *projections))
-                                   for variable, target, span, projections in self.readings)))
+                           readings, *((self.syntax,) if self.syntax else ()))
 
     @classmethod
     def from_stable_key(cls, key):
         """冷恢复当前请求的完整变量和来源，不丢失输入 occurrence 顺序。"""
         fields = unpack_record(key, BINDING)
-        if len(fields) != 4:
+        if len(fields) not in (4, 5):
             raise ValueError("request input binding is truncated")
         readings = []
         for row in unpack_record(fields[3], SEQUENCE):
@@ -127,7 +136,7 @@ class InputOperationRequestBinding:
             if len(parts) != 4 or len(parts[0]) != 1:
                 raise ValueError("request input reader is truncated")
             readings.append((parts[0][0], parts[1], parts[2], unpack_record(parts[3], SEQUENCE)))
-        result = cls(fields[0], fields[1], fields[2], tuple(readings))
+        result = cls(fields[0], fields[1], fields[2], tuple(readings), fields[4] if len(fields) == 5 else ())
         if result.stable_key() != key:
             raise ValueError("request input binding is not canonical")
         return result
@@ -183,6 +192,15 @@ def attach_operation_request(frames, structure):
     return replace(structure, operation_keys=operations, operation_request_bindings=bindings)
 
 
+def operation_request_binding_matches(frame, binding, structure):
+    """精确问式和已由当前挂载图重放的组合读取共享后续跨度核验。"""
+    if not binding.syntax:
+        return match_operation_request_frames((frame,), structure) == (binding,)
+    from pure_integer_ai.cognition.understanding.operation_goal_syntax import validate_goal_layout
+
+    return validate_goal_layout(frame, binding, structure)
+
+
 def operation_request_input_view(structure):
     """A full request activates exactly its readers, without guessing any answer.
 
@@ -194,7 +212,7 @@ def operation_request_input_view(structure):
         return structure
     request, = structure.operation_request_bindings
     frame = OperationRequestFrame.from_stable_key(request.frame_key)
-    if match_operation_request_frames((frame,), structure) != (request,):
+    if not operation_request_binding_matches(frame, request, structure):
         raise ValueError("request scope requires one exact complete current frame match")
     members = {key for _variable, _target, _span, keys in request.readings for key in keys}
     if not members <= {item.stable_key() for item in structure.semantic_candidates}:

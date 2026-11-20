@@ -20,6 +20,8 @@ def compile_train_operation_request_gap_record(record):
             or any(type(key) is not list for key in keys)):
         raise ValueError("request gap learning requires bounded complete parent frames")
     parents = tuple(OperationRequestFrame.from_stable_key(tuple(key)) for key in keys)
+    if any(parent.composition_key for parent in parents):
+        raise ValueError("request gap learning requires original noncomposed parent frames")
     if len(set(parents)) != len(parents):
         raise ValueError("request gap learning parent frames must be unique")
     first = parents[0]

@@ -30,6 +30,7 @@ MEMORY_CATEGORY_RESPONSE = 9
 MEMORY_CATEGORY_ARTIFACT = ARTIFACT_MEMORY_CATEGORY
 MEMORY_CATEGORY_GRAPH_INPUT = 11
 MEMORY_CATEGORY_OPERATION_REQUEST = 12
+MEMORY_CATEGORY_USER_TOPIC = 13
 
 
 def frame_key(tag: int, *parts: tuple[int, ...]) -> tuple[int, ...]:
@@ -73,7 +74,7 @@ def memory_candidate_category(key: tuple[int, ...]) -> int:
             raise ValueError("Memory generic candidate category 非法")
         return parts[0][0]
     parts = _parts(key, MEMORY_CANDIDATE_VERSION)
-    if not parts or len(parts[0]) != 1 or parts[0][0] not in range(1, 13):
+    if not parts or len(parts[0]) != 1 or parts[0][0] not in range(1, MEMORY_CATEGORY_USER_TOPIC + 1):
         raise ValueError("Memory input candidate category 非法")
     return parts[0][0]
 
@@ -149,6 +150,10 @@ def memory_candidate_routes(key: tuple[int, ...]) -> tuple[tuple[int, ...], ...]
         memory_operation_request_binding(key)
         # binding 内含当前 input source，结构路由不把历史变量当作当前事实。
         return tuple(sorted(routes))
+    if category == MEMORY_CATEGORY_USER_TOPIC:
+        if len(parts) != 2 or not parts[1]:
+            raise ValueError("user topic hypothesis lacks its observed act")
+        return ()
     if category == MEMORY_CATEGORY_RESPONSE:
         if len(parts) != 3 or not parts[1] or not parts[2]:
             raise ValueError("Memory 回应候选必须保留输出证明引用和实际动作")

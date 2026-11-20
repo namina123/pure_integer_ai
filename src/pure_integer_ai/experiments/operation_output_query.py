@@ -74,6 +74,13 @@ def execution_proof_consumed(execution, state):
 
 def consumed_current_request_key(execution, state, hypotheses, current_observation_key):
     """Use the current complete O/H/E and its Companion mirror, never an old answer."""
+    if execution.query_key != state.query_key:
+        return ()
+    return consumed_request_key(execution.witness.program.operation_key, state, hypotheses, current_observation_key)
+
+
+def consumed_request_key(operation_key, state, hypotheses, current_observation_key):
+    """按当轮查询核对请求的 O/H/E 与 Companion 映射。"""
     from dataclasses import replace
     from pure_integer_ai.cognition.shared.memory_event import MEMORY_OBJECT_EVIDENCE, MEMORY_OBJECT_OBSERVATION
     from pure_integer_ai.cognition.understanding.query_memory_candidates import (
@@ -84,8 +91,8 @@ def consumed_current_request_key(execution, state, hypotheses, current_observati
     selected = []
     for hypothesis in hypotheses:
         request = memory_operation_request_binding(hypothesis.candidate_key)
-        if (request is None or request.source_ref != execution.query_key
-                or request.operation_key != execution.witness.program.operation_key
+        if (request is None or request.source_ref != state.query_key
+                or request.operation_key != operation_key
                 or not current_observation_key or hypothesis.observation_key != current_observation_key):
             continue
         if (BindingEntry(hypothesis.hypothesis_kind, hypothesis.candidate_key, space=2,

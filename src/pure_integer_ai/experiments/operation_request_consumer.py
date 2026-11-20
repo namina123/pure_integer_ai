@@ -9,7 +9,7 @@ from pure_integer_ai.cognition.shared.query_state import (
 )
 from pure_integer_ai.cognition.shared.memory_event import MEMORY_OBJECT_EVIDENCE
 from pure_integer_ai.cognition.understanding.query_operation_requests import (
-    BINDING, OperationRequestFrame, match_operation_request_frames,
+    BINDING, OperationRequestFrame, operation_request_binding_matches,
 )
 
 
@@ -20,6 +20,14 @@ def validate_operation_request_frames(frames, witnesses):
         if len(selected) != 1:
             raise ValueError("request frame has no unique current semantic program")
         witness, = selected
+        if frame.composition_key:
+            from pure_integer_ai.cognition.understanding.observed_request_protocol import (
+                OBSERVED_REQUEST, program_digest, verify_observed_frame,
+            )
+            if frame.composition_key[0] == OBSERVED_REQUEST:
+                _, observed_program = verify_observed_frame(frame)
+                if observed_program != program_digest(witness):
+                    raise ValueError("observed request program and output contract changed")
         if (frame.source_identity != witness.source_identity or frame.license_identity != witness.license_identity
                 or {row[0] for row in frame.readers} != set(witness.program.external_variables)):
             raise ValueError("request frame permission or complete external-variable contract drifted")
@@ -48,7 +56,7 @@ def request_variables_from_readers(witness, structure, facts, core, *, require_f
     binding, = structure.operation_request_bindings
     frame = OperationRequestFrame.from_stable_key(binding.frame_key)
     validate_operation_request_frames((frame,), (witness,))
-    if match_operation_request_frames((frame,), structure) != (binding,):
+    if not operation_request_binding_matches(frame, binding, structure):
         return None
     by_key = {fact.proposition_key: fact for fact in facts}
     surfaces = {fact.proposition.stable_key(): fact for fact in core.active_surface_facts()}
@@ -80,7 +88,7 @@ def operation_request_query_seeds(structure, query_key, owner_weight):
         return ()
     binding, = structure.operation_request_bindings
     frame = OperationRequestFrame.from_stable_key(binding.frame_key)
-    if match_operation_request_frames((frame,), structure) != (binding,):
+    if not operation_request_binding_matches(frame, binding, structure):
         raise ValueError("request Core root differs from its complete current input")
     targets = tuple(sorted({row[1] for row in binding.readings}))
     return tuple((

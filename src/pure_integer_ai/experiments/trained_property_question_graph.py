@@ -1,0 +1,244 @@
+"""Read trained property questions and select their precise Core relation."""
+
+from contextlib import closing
+from dataclasses import dataclass, replace
+from hashlib import sha256
+from pathlib import Path
+import sqlite3
+
+from pure_integer_ai.cognition.understanding.query_input_structure import (
+    PROJECTION_FILLER,
+    SPAN_TRAINED,
+    STRUCTURE_CLOSED,
+    InputRelationCandidate,
+    InputSemanticCandidate,
+    InputSpan,
+)
+from pure_integer_ai.cognition.understanding.query_open_roles import pack_record, unpack_record
+from pure_integer_ai.experiments.kdconv_structure_bridge import NAMESPACE, ROLE_SUBJECT
+from pure_integer_ai.experiments.trained_property_aliases import ALIAS_EDGE
+from pure_integer_ai.experiments.trained_property_topic import INTRODUCE, TrainedTopicGrammar, read_topic_grammar
+from pure_integer_ai.storage.integer_codec import decode_integer_tuple, encode_integer_tuple
+
+
+FRAME, PROGRAM, JOIN = 93280, 93281, 93286
+LITERAL, SUBJECT, ATTRIBUTE = 1, 2, 3
+
+
+def graph_digest(provenance, rules):
+    return sha256(encode_integer_tuple(pack_record(PROGRAM, provenance, *rules))).digest()
+
+
+def property_join_digest(provenance, marks):
+    """记录允许的有序分句连接及其独立课程身份。"""
+    return sha256(encode_integer_tuple(pack_record(JOIN, provenance, *marks))).digest()
+
+
+@dataclass(frozen=True, slots=True)
+class PropertyQuestion:
+    subject: tuple[int, ...]
+    attribute: tuple[int, ...]
+    layout: tuple[tuple[int, int, int], ...]
+    subject_key: tuple[int, ...] = ()
+    alias_graph: tuple[int, ...] = ()
+
+
+def _read_frame(key):
+    """恢复包含规范属性及可选表面词形的有序问式。"""
+    attribute, *parts = unpack_record(key, FRAME)
+    slots = tuple(part[0] for part in parts if part and part[0] in (SUBJECT, ATTRIBUTE))
+    if (not attribute or slots not in ((ATTRIBUTE,), (SUBJECT, ATTRIBUTE), (ATTRIBUTE, SUBJECT))
+            or not any(len(part) > 1 for part in parts) or len(parts) > 7
+            or any(not part or part[0] not in (LITERAL, SUBJECT, ATTRIBUTE)
+                   or (part[0] == LITERAL and len(part) == 1)
+                   or (part[0] == SUBJECT and len(part) != 1) for part in parts)
+            or any(unit > 0x10FFFF or 0xD800 <= unit <= 0xDFFF
+                   for unit in (*attribute, *(unit for part in parts for unit in part[1:])))):
+        raise ValueError("invalid trained property question")
+    return attribute, tuple(parts)
+
+
+@dataclass(frozen=True, slots=True)
+class TrainedPropertyQuestionGraph:
+    frames: tuple
+    topic_grammar: TrainedTopicGrammar | None = None
+    request_joins: tuple[tuple[int, ...], ...] = ()
+
+    def match(self, values, subjects):
+        """匹配完整有序跨度，区分可观察词形与实际属性身份。"""
+        matches = self._match_frames(values, subjects)
+        grammar = self.topic_grammar
+        if grammar is not None and self.request_joins and len(values) <= 256:
+            matches.update(self._match_joined_request(values, subjects, grammar))
+        if len(matches) == 1:
+            return next(iter(matches))
+        scopes = {(match.subject, match.subject_key, match.alias_graph, match.attribute,
+                   tuple((kind, start, end if kind == SUBJECT else start)
+                         for kind, start, end in match.layout if kind in (SUBJECT, ATTRIBUTE)))
+                  for match in matches}
+        if len(scopes) == 1:
+            # 规范属性和其扩展词形可共用起点。保留有序跨度最大的属性读法。
+            return min(matches, key=lambda match: (
+                -sum(end - start for kind, start, end in match.layout if kind == ATTRIBUTE), match.layout))
+        return None
+
+    def _match_frames(self, values, subjects):
+        """返回对整段输入具有完整覆盖的属性框架。"""
+        matches = set()
+        aliases = self.topic_grammar.aliases if self.topic_grammar is not None else None
+        choices_with_subject = tuple((subject, (), ()) for subject in subjects)
+        if aliases is not None:
+            choices_with_subject += tuple((surface, target, aliases.identity)
+                                          for surface, target in aliases.matching(values))
+        seen_units = set(values)
+        for attribute, parts in self.frames:
+            attribute_part, = (part for part in parts if part[0] == ATTRIBUTE)
+            surface_attribute = attribute_part[1:] or attribute
+            if surface_attribute[0] not in seen_units:
+                continue
+            choices = choices_with_subject if (SUBJECT,) in parts else (((), (), ()),)
+            for subject, target, graph in choices:
+                cursor = 0
+                layout = []
+                for kind, *literal in parts:
+                    units = (subject if kind == SUBJECT else surface_attribute if kind == ATTRIBUTE else tuple(literal))
+                    end = cursor + len(units)
+                    if values[cursor:end] != units:
+                        break
+                    layout.append((kind, cursor, end))
+                    cursor = end
+                else:
+                    if cursor == len(values):
+                        matches.add(PropertyQuestion(subject, attribute, tuple(layout), target, graph))
+        return matches
+
+    def _match_joined_request(self, values, subjects, grammar):
+        """唯一完整标题分句先绑定主体，后继问式才声明当前属性。"""
+        matches = set()
+        boundaries = {start + len(mark) for mark in self.request_joins
+                      for start in range(len(values) - len(mark))
+                      if values[start:start + len(mark)] == mark}
+        for split in sorted(boundaries):
+            first, last = values[:split], values[split:]
+            leading_subjects = {name for name in subjects if any(
+                first[start:start + len(name)] == name for start in range(len(first) - len(name) + 1))}
+            explicit_aliases = grammar.bracketed_aliases(first)
+            act = grammar.read(first, tuple(sorted(leading_subjects | explicit_aliases.keys())))
+            if not act or act[0] != INTRODUCE:
+                continue
+            _, subject, (start, end) = act
+            alias = explicit_aliases.get(subject, ())
+            if alias and subject in leading_subjects:
+                continue
+            rest_subjects = tuple(name for name in subjects if any(
+                last[pos:pos + len(name)] == name for pos in range(len(last) - len(name) + 1)))
+            for request in self._match_frames(last, rest_subjects):
+                if request.subject:
+                    continue
+                joined = ((LITERAL, 0, start), (SUBJECT, start, end), (LITERAL, end, split),
+                          *((kind, split + left, split + right) for kind, left, right in request.layout))
+                identity = grammar.aliases.identity if alias else ()
+                matches.add(PropertyQuestion(subject, request.attribute, joined, alias, identity))
+        return matches
+
+
+def read_property_question_graph(path):
+    """回读属性框架、主题规则和可选的有序分句课程。"""
+    path = Path(path).resolve(strict=True)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        provenance, digest = db.execute("SELECT provenance,digest FROM owner").fetchone()
+        keys = tuple(sorted(decode_integer_tuple(key) for key, in db.execute("SELECT key FROM frame")))
+        topic_grammar = read_topic_grammar(db)
+        joins = _read_property_joins(db, topic_grammar)
+    identity = decode_integer_tuple(provenance)
+    if not identity or not keys or digest != graph_digest(identity, keys):
+        raise ValueError("trained property question graph identity differs")
+    return TrainedPropertyQuestionGraph(tuple(_read_frame(key) for key in keys), topic_grammar, joins)
+
+
+def _read_property_joins(db, grammar):
+    """只采用写入模型且可闭合为完整问句边界的分句成员。"""
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='property_join_owner'").fetchone() is None:
+        return ()
+    provenance, digest = db.execute("SELECT provenance,digest FROM property_join_owner").fetchone()
+    source = decode_integer_tuple(provenance)
+    marks = tuple(sorted(decode_integer_tuple(key) for key, in db.execute("SELECT key FROM property_join")))
+    if (not source or not marks or digest != property_join_digest(source, marks) or grammar is None
+            or not grammar.request_heads or not set(marks).issubset(grammar.stops)):
+        raise ValueError("主题到请求的分句边界与独立课程身份不符")
+    return marks
+
+
+def matching_subjects(runtime, values):
+    subjects = {name for i, value in enumerate(values)
+                for name in runtime._subject_postings.get(value, ())
+                if len(name) >= 2 and values[i:i + len(name)] == name}
+    return tuple(sorted(subjects))
+
+
+def without_property_facts(structure, fact_keys):
+    """Remove unlicensed property candidates from a warm projector."""
+    if not fact_keys:
+        return structure
+    relations = tuple(row for row in structure.relation_candidates if row.proposition_key not in fact_keys)
+    keep = {row.stable_key() for row in relations}
+    return replace(structure,
+        relation_candidates=relations,
+        semantic_candidates=tuple(row for row in structure.semantic_candidates if row.proposition_key not in fact_keys),
+        open_relations=tuple(row for row in structure.open_relations if row.frame.proposition not in fact_keys),
+        discourse_compositions=tuple(row for row in structure.discourse_compositions
+                                     if all(key in keep for group in row.operand_relation_keys for key in group)),
+        discourse_gaps=tuple(row for row in structure.discourse_gaps
+                             if all(key in keep for key in (*row.left_relation_keys, *row.right_relation_keys))))
+
+
+def subject_binding(fact):
+    return next(binding for binding in fact.bindings if binding.role.components[-2:] == (NAMESPACE, ROLE_SUBJECT))
+
+
+def select_property_fact(runtime, request, topic=()):
+    """Keep distinct values open even when one has more training support."""
+    topic = topic or request.subject_key
+    if topic:
+        available = runtime.page_in_for_graph_object_keys((topic,))
+    elif request.subject:
+        available = runtime.page_in_for_values(request.subject)
+    else:
+        return None
+    matching = tuple(fact for fact in available
+                     if tuple(map(ord, fact.cue)) == request.attribute
+                     and (subject_binding(fact).filler.stable_key() == topic if topic else
+                          tuple(map(ord, subject_binding(fact).surface)) == request.subject))
+    if len(matching) == 1:
+        return matching[0]
+    return None
+
+
+def property_input_view(structure, projector, fact, request):
+    """Bind the fact and preserve the trained syntax's entire scope."""
+    key = fact.proposition.stable_key()
+    projected = projector.project(structure.token_values)
+    relation = next(item for item in projector.structures if item.proposition_key == key)
+    spans = tuple(InputSpan(projected.source_ref, start, end, SPAN_TRAINED,
+                            projected.token_values[start:end]) for _, start, end in request.layout)
+    span_layout = request.layout
+    candidates = tuple(row for row in projected.semantic_candidates
+                       if row.proposition_key == key and not row.concept_route_key)
+    if request.subject_key:
+        member, = (row for row in relation.members if row.candidate_key == request.subject_key
+                   and row.projection_kind == PROJECTION_FILLER
+                   and row.role_key == subject_binding(fact).role.stable_key())
+        span, = (span for (kind, _, _), span in zip(request.layout, spans) if kind == SUBJECT)
+        candidates += (InputSemanticCandidate(member.candidate_key, member.object_kind, member.projection_kind,
+                       span.ref_key, member.proposition_key, member.predicate_key, member.role_key,
+                       member.source_ref, member.member_ordinal),)
+        span_layout += (pack_record(ALIAS_EDGE, request.alias_graph, request.subject, request.subject_key),)
+    carrier = pack_record(FRAME, (NAMESPACE, 1 if request.subject else 3), request.attribute, *span_layout)
+    selected = InputRelationCandidate(key, fact.predicate.stable_key(),
+        relation.relation_structure_key(), carrier,
+        relation.source_ref, tuple(sorted({span.ref_key for span in spans})), 2, 2, 1, 1, 0, STRUCTURE_CLOSED, 0)
+    return replace(projected, relation_candidates=(selected,),
+        spans=tuple(sorted(set((*projected.spans, *spans)), key=InputSpan.stable_key)),
+        semantic_candidates=tuple(sorted(set(candidates), key=InputSemanticCandidate.stable_key)),
+        carrier_candidates=(), open_relations=(), concept_routes=(), concept_links=(),
+        discourse_compositions=(), discourse_gaps=())

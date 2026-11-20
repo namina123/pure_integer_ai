@@ -287,6 +287,7 @@ class GenericResponseGeneration:
     trace: tuple[int, ...]
     emitted_units: tuple[int, ...]
     graph_slots: tuple[tuple[int, ObservedGraphSurfaceProposal], ...] = ()
+    result_proof: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         if (not isinstance(self.response_plan, ResponsePlan)
@@ -488,9 +489,10 @@ def read_delivery_proof(memory: TrainedDialogueMemoryGraph,
     key = memory.intake.event_log.scoped_identities.registry.read_key(
         DELIVERY_PROOF_IDENTITY, proof_hash)
     fields = _parts(key, DELIVERY_PROOF_IDENTITY)
-    if (len(fields) not in {5, 6}
-            or fields[0] not in {(1,), (2,), (3,), (4,)}
-            or (len(fields) == 6 and fields[0] != (3,))):
+    if (len(fields) not in {5, 6, 7}
+            or fields[0] not in {(1,), (2,), (3,), (4,), (5,)}
+            or (len(fields) == 6 and fields[0] != (3,))
+            or ((len(fields) == 7) != (fields[0] == (5,)))):
         raise ValueError("Delivery proof schema mismatch")
     source = SourceRef.from_stable_key(fields[1])
     if source.owner != ref.owner or source.versions != ref.versions:
@@ -538,6 +540,7 @@ def record_factual_response_delivery(
         memory: TrainedDialogueMemoryGraph,
         state: QueryState,
         generation: FactualResponseGeneration,
+        *, goal=None,
         ) -> FactualResponseDeliveryReceipt:
     """Persist a bounded factual ResponsePlan after successful host delivery.
 
@@ -818,6 +821,9 @@ def record_factual_response_delivery(
         )
         uses.append(use)
         outcomes.append(outcome)
+    if goal is not None:
+        from pure_integer_ai.experiments.operation_goal_runtime import record_goal_focus
+        record_goal_focus(memory, goal, generation.input_observation, proof_ref, output)
     memory.candidate_index.synchronize()
     _commit_response_memory(memory)
     return FactualResponseDeliveryReceipt(
@@ -952,6 +958,7 @@ def record_open_response_delivery(
 def record_generic_response_delivery(
         memory: TrainedDialogueMemoryGraph, state: QueryState,
         generation: GenericResponseGeneration,
+        *, goal=None,
         ) -> GenericResponseDeliveryReceipt:
     """Adopt one current generic response without creating a Core fact."""
     if (not isinstance(memory, TrainedDialogueMemoryGraph)
@@ -959,6 +966,9 @@ def record_generic_response_delivery(
             or not isinstance(generation, GenericResponseGeneration)):
         raise TypeError("generic delivery requires typed Memory/query/generation")
     response = generation.response_plan
+    if generation.result_proof:
+        from pure_integer_ai.experiments.operation_result import verify_result_delivery
+        verify_result_delivery(memory, state, generation)
     if (unvisited_frontier(state.frontier, state.visited)
             or any(root.status == ROOT_PENDING for root in state.roots)
             or {root.owner_space for root in state.roots} != {1, 2, 3}
@@ -1013,11 +1023,11 @@ def record_generic_response_delivery(
           for category, proposal in generation.graph_slots),
     )
     proof = frame_key(
-        DELIVERY_PROOF_IDENTITY, (3,), source.stable_key(),
+        DELIVERY_PROOF_IDENTITY, ((5,) if generation.result_proof else (3,)), source.stable_key(),
         generation.input_observation.stable_key(),
         response.response_act.stable_key(),
         frame_key(1, *(ref.stable_key() for ref in used_refs)),
-        graph_slot_record)
+        graph_slot_record, *((generation.result_proof,) if generation.result_proof else ()))
     proof_hash = events.scoped_identities.registry.register(
         DELIVERY_PROOF_IDENTITY, proof)
     proof_ref = _delivery_proof_identity(source, proof_hash)
@@ -1088,6 +1098,12 @@ def record_generic_response_delivery(
                 generation.emitted_units))
         uses.append(use)
         outcomes.append(outcome)
+    if generation.result_proof:
+        from pure_integer_ai.experiments.operation_result import record_result_task
+        record_result_task(memory, generation.result_proof, output.turn_seq, proof_hash)
+    if goal is not None:
+        from pure_integer_ai.experiments.operation_goal_runtime import record_goal_focus
+        record_goal_focus(memory, goal, generation.input_observation, proof_ref, output)
     memory.candidate_index.synchronize()
     _commit_response_memory(memory)
     return GenericResponseDeliveryReceipt(

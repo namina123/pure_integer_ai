@@ -13,7 +13,9 @@ def _proof_authorizes_generic_input(episode, source, proof_reader):
     if proof_reader is None or episode.selected_path_ref is None or episode.intent_ref is None:
         return False
     fields = unpack_record(proof_reader(episode.selected_path_ref.value()), DELIVERY_PROOF_IDENTITY)
-    return (len(fields) in (5, 6) and fields[0] == (3,)
+    supported = ((len(fields) in (5, 6) and fields[0] == (3,))
+                 or (len(fields) == 7 and fields[0] == (5,)))
+    return (supported
             and SourceRef.from_stable_key(fields[1]) == source
             and fields[2] == episode.input_observation_ref.stable_key()
             and fields[3] == episode.intent_ref.value().stable_key()

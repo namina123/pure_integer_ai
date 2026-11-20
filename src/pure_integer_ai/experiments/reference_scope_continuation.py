@@ -80,6 +80,8 @@ def continuation_input(memory, context):
             or output.document_id <= source.document_id):
         raise ValueError('focus continuation crosses source, owner, version, space or logical order')
     proof = unpack_record(read_delivery_proof(memory, context.proof_ref), DELIVERY_PROOF_IDENTITY)
+    if proof[0] == (5,):
+        return False, None, ()
     if (len(proof) not in (5, 6) or proof[0] != (3,)
             or proof[1] != source.stable_key() or proof[2] != observation.stable_key()
             or proof[3] != context.response_act.stable_key()

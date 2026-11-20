@@ -43,9 +43,9 @@ def verify_delivered_recall(input_row, episode_row, output_row, current_source, 
         raise ValueError('delivered recall Episode does not bind the actual input and output')
     proof_ref = episode.selected_path_ref.value()
     proof = unpack_record(proof_reader(proof_ref), 91530)
-    if not proof or proof[0] not in ((3,), (4,)):
+    if not proof or proof[0] not in ((3,), (4,), (5,)):
         return False
-    if (len(proof) not in (5, 6) or proof[1] != before.stable_key()
+    if (len(proof) not in ((7,) if proof[0] == (5,) else (5, 6)) or proof[1] != before.stable_key()
             or proof[2] != inp.object_ref.stable_key()
             or proof[3] != episode.intent_ref.value().stable_key()):
         raise ValueError('delivered recall proof source/input/action differs')

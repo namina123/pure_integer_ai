@@ -5,9 +5,14 @@ from pure_integer_ai.experiments.trained_dialogue_memory_graph import (
     DIALOGUE_MEMORY_POSTING_TABLE,
     TrainedDialogueMemoryGraph,
 )
+from pure_integer_ai.experiments.trained_response_delivery import (
+    GenericResponseGeneration,
+    record_generic_response_delivery,
+)
 from pure_integer_ai.cognition.shared.identity import (
     OBJECT_CONTEXT_SCOPE,
     ObjectIdentity,
+    concept_identity,
 )
 from pure_integer_ai.cognition.shared.memory_event import (
     EpisodePayload,
@@ -17,11 +22,14 @@ from pure_integer_ai.cognition.shared.memory_event import (
     MemoryLinkedRef,
     memory_object_ref,
 )
+from pure_integer_ai.cognition.shared.query_state import ROOT_EMPTY, ROOT_EXPANDED, QueryRoot, QueryState
+from pure_integer_ai.cognition.shared.response_plan import ResponsePlan, ResponseRealization, ResponseSlot, response_act_identity
 from pure_integer_ai.cognition.shared.scope_identity import (
     CLOCK_MEMORY_CREATED,
     LogicalClockIdentity,
     session_scope,
 )
+from pure_integer_ai.cognition.shared.semantic_object import role_identity
 from pure_integer_ai.cognition.understanding.memory_intake import (
     ObservationIntakeDraft,
 )
@@ -114,23 +122,24 @@ def test_cross_turn_context_link_is_bounded_and_recoverable(tmp_path):
             current_ref = memory.intake.result_for_source(current.source).observation_ref
             assert current_ref is not None
             input_lengths.append(len(current_ref.stable_key()))
-            output = memory.append(f"output {turn}", speaker_kind=2)
+            state = QueryState((turn,), roots=(
+                QueryRoot(1, (1,), ROOT_EMPTY, 1),
+                QueryRoot(2, current_ref.stable_key(), ROOT_EXPANDED, 1),
+                QueryRoot(3, (3,), ROOT_EMPTY, 1),
+            ))
+            surface = f"output {turn}"
+            act = response_act_identity((1,))
+            filler = concept_identity((1,))
+            slot = ResponseSlot(role_identity((1,)), filler, surface, True, 1,
+                                allowed_node_kinds=(filler.object_kind,))
+            plan = ResponsePlan(act, (), (slot,), (ResponseRealization(surface, act, 1, 1),),
+                                (), memory_refs=(current_ref,))
+            delivery = record_generic_response_delivery(memory, state,
+                GenericResponseGeneration(plan, current_ref, (turn,), tuple(map(ord, surface))))
+            output = delivery.output
             output_ref = memory.intake.result_for_source(output.source).observation_ref
             assert output_ref is not None
-            session = session_scope(
-                memory.session_id, owner=memory.owner,
-                versions=current.source.versions)
-            created = memory.intake.event_log.scoped_identities.resume_clock(
-                LogicalClockIdentity(session, CLOCK_MEMORY_CREATED)).advance()
-            episode_payload = EpisodePayload(
-                current_ref, None, (), None, MemoryLinkedRef.memory(output_ref),
-                (), (), None, output.turn_seq, session, created)
-            episode_ref = memory_object_ref(
-                memory.intake.event_log.memory_space_identity,
-                MEMORY_OBJECT_EPISODE, episode_payload.stable_key(),
-                owner=memory.owner, versions=current.source.versions)
-            memory.intake.event_log.append(MemoryEvent(
-                MEMORY_EVENT_EPISODE, episode_ref, session, episode_payload))
+            episode_payload = delivery.episode.event.payload
             if turn == 1:
                 first_input, first_output = current_ref, output_ref
 
@@ -139,9 +148,10 @@ def test_cross_turn_context_link_is_bounded_and_recoverable(tmp_path):
         assert tuple(item.document_id for item in memory._preceding_response_sources(
             history_limit=2)) == (6, 8)
         assert memory.response_episodes_for(output_ref) == (episode_payload,)
-        assert memory.response_episodes_for(output_ref) == (episode_payload,)
-        active = memory.active_structures(observation_refs=(current_ref,))
+        active = memory.active_structures(observation_refs=(current_ref, output_ref))
         assert [item.turn_seq for item in active.observations] == list(range(1, 9))
+        session = session_scope(memory.session_id, owner=memory.owner,
+                                versions=current.source.versions)
         delayed = EpisodePayload(
             first_input, None, (), None, MemoryLinkedRef.memory(first_output),
             (), (), None, 2, session,
