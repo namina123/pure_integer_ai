@@ -17,6 +17,7 @@ from pure_integer_ai.cognition.understanding.query_input_structure import (
 from pure_integer_ai.cognition.understanding.query_open_roles import pack_record, unpack_record
 from pure_integer_ai.experiments.kdconv_structure_bridge import NAMESPACE, ROLE_SUBJECT
 from pure_integer_ai.experiments.trained_property_aliases import ALIAS_EDGE
+from pure_integer_ai.experiments.trained_property_repair import PropertyRepairGrammar, read_property_repair
 from pure_integer_ai.experiments.trained_property_topic import INTRODUCE, TrainedTopicGrammar, read_topic_grammar
 from pure_integer_ai.storage.integer_codec import decode_integer_tuple, encode_integer_tuple
 
@@ -63,6 +64,7 @@ class TrainedPropertyQuestionGraph:
     frames: tuple
     topic_grammar: TrainedTopicGrammar | None = None
     request_joins: tuple[tuple[int, ...], ...] = ()
+    repair: PropertyRepairGrammar | None = None
 
     def match(self, values, subjects):
         """匹配完整有序跨度，区分可观察词形与实际属性身份。"""
@@ -122,7 +124,7 @@ class TrainedPropertyQuestionGraph:
             first, last = values[:split], values[split:]
             leading_subjects = {name for name in subjects if any(
                 first[start:start + len(name)] == name for start in range(len(first) - len(name) + 1))}
-            explicit_aliases = grammar.bracketed_aliases(first)
+            explicit_aliases = grammar.introduction_aliases(first)
             act = grammar.read(first, tuple(sorted(leading_subjects | explicit_aliases.keys())))
             if not act or act[0] != INTRODUCE:
                 continue
@@ -150,10 +152,11 @@ def read_property_question_graph(path):
         keys = tuple(sorted(decode_integer_tuple(key) for key, in db.execute("SELECT key FROM frame")))
         topic_grammar = read_topic_grammar(db)
         joins = _read_property_joins(db, topic_grammar)
+        repair = read_property_repair(db, digest)
     identity = decode_integer_tuple(provenance)
     if not identity or not keys or digest != graph_digest(identity, keys):
         raise ValueError("trained property question graph identity differs")
-    return TrainedPropertyQuestionGraph(tuple(_read_frame(key) for key in keys), topic_grammar, joins)
+    return TrainedPropertyQuestionGraph(tuple(_read_frame(key) for key in keys), topic_grammar, joins, repair)
 
 
 def _read_property_joins(db, grammar):

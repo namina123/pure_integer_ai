@@ -1609,11 +1609,16 @@ class TrainedGraphQueryBridge:
                     session_id=session_id,
                     input_projector=self.input_projector,
                 )
-                if self.property_question_graph is not None and self.property_question_graph.topic_grammar is not None:
+                if self.property_question_graph is not None:
                     from functools import partial
-                    from pure_integer_ai.experiments.trained_property_topic import topic_hypothesis
-                    self.memory.user_topic_hypothesis = partial(
-                        topic_hypothesis, self.property_question_graph.topic_grammar, self.kdconv_runtime)
+                    if self.property_question_graph.topic_grammar is not None:
+                        from pure_integer_ai.experiments.trained_property_topic import topic_hypothesis
+                        self.memory.user_topic_hypothesis = partial(
+                            topic_hypothesis, self.property_question_graph.topic_grammar, self.kdconv_runtime)
+                    if self.property_question_graph.repair is not None:
+                        from pure_integer_ai.experiments.trained_property_repair import missing_subject_hypothesis
+                        self.memory.user_property_hypothesis = partial(
+                            missing_subject_hypothesis, self.property_question_graph, self.kdconv_runtime)
         self._diagnostic_stage("memory_ready")
         self.filler_edges: dict[tuple[int, ...], tuple[ActiveRelationSurface, ...]] = {}
         for fact in facts:
@@ -3189,16 +3194,36 @@ class TrainedGraphQueryBridge:
             self._restored_factual_topic_keys = (topic,)
         return view
 
-    def _restore_user_property_topic(self, structure, request, grammar):
-        if grammar is None or self._input_observation_ref is None:
+    def _restore_user_property_topic(self, structure, request, graph):
+        """恢复用户已声明主题，或保留已观察的待补主体。"""
+        if self._input_observation_ref is None:
             return structure
         from pure_integer_ai.experiments.trained_property_topic import recover_topic
 
-        recovered = recover_topic(self.memory, self._input_observation_ref, grammar)
+        recovered = (recover_topic(self.memory, self._input_observation_ref, graph.topic_grammar)
+                     if graph.topic_grammar is not None else None)
         if recovered is None:
+            if graph.repair is not None:
+                from pure_integer_ai.experiments.trained_property_repair import pending_property
+                pending = pending_property(self.memory, self._input_observation_ref, graph.repair)
+                if pending is not None and pending[0] == request.attribute:
+                    self._missing_property_subject = pending[1]
             return structure
         topic, dependencies = recovered
         result = self._apply_trained_property_question(structure, request, topic=topic)
+        if result is not structure:
+            self._user_property_topic = dependencies
+        return result
+
+    def _restore_property_subject_reply(self, structure, graph):
+        """接入实际交付过的澄清，并把绑定交给既有 Core 查询。"""
+        from pure_integer_ai.experiments.trained_property_repair import repaired_property
+
+        recovered = repaired_property(graph, self.kdconv_runtime, self.memory, self._input_observation_ref, structure)
+        if recovered is None:
+            return structure
+        request, dependencies = recovered
+        result = self._apply_trained_property_question(structure, request)
         if result is not structure:
             self._user_property_topic = dependencies
         return result
@@ -3525,10 +3550,13 @@ class TrainedGraphQueryBridge:
             values = input_structure.token_values
             if (self._kdconv_query_propositions or input_structure.operation_keys
                     or input_structure.assertion_scope_bindings or input_structure.graph_object_keys
-                    or matching_subjects(self.kdconv_runtime, values)):
+                    or getattr(self, "_goal_reading", None) is not None):
                 return input_structure
             property_request = graph.match(values, ())
             if property_request is None or property_request.subject:
+                return (self._restore_property_subject_reply(input_structure, graph)
+                        if graph.repair is not None else input_structure)
+            if matching_subjects(self.kdconv_runtime, values):
                 return input_structure
         # The same canonical topic binding is needed before Memory.append as
         # it is during query().  Before append there is no current Observation
@@ -3542,7 +3570,7 @@ class TrainedGraphQueryBridge:
             observation_refs = tuple(ref for ref in self.memory._preceding_response_refs()
                                      if observation_reference_source(ref).document_id == before - 1)
             if not observation_refs:
-                return self._restore_user_property_topic(input_structure, property_request, graph.topic_grammar)
+                return self._restore_user_property_topic(input_structure, property_request, graph)
         elif self._input_observation_ref is None:
             observation_refs = self.memory._preceding_response_refs()
             if not observation_refs:
@@ -3558,7 +3586,7 @@ class TrainedGraphQueryBridge:
         )
         if not contexts or self.kdconv_runtime is None:
             if property_request is not None:
-                return self._restore_user_property_topic(input_structure, property_request, graph.topic_grammar)
+                return self._restore_user_property_topic(input_structure, property_request, graph)
             return input_structure
         subject_role = (91630, 1)
         def is_subject(identity: ObjectIdentity) -> bool:
@@ -3570,6 +3598,8 @@ class TrainedGraphQueryBridge:
             for slot in context.slots
             if is_subject(slot.role)
         }
+        if not topics and property_request is not None and graph.repair is not None:
+            return self._restore_user_property_topic(input_structure, property_request, graph)
         if len(topics) != 1:
             return input_structure
         topic = next(iter(topics))
@@ -5202,6 +5232,7 @@ class TrainedGraphQueryBridge:
         self._event_time_query_edge_keys = frozenset()
         self._restored_factual_topic_keys = ()
         self._user_property_topic = None
+        self._missing_property_subject = None
         self._fact_query_operations = ()
         self._dynamic_slot_question_roles = ()
         self._dynamic_slot_query_blocked = False
@@ -6632,12 +6663,17 @@ class TrainedGraphQueryBridge:
                     if unanchored_reference or unselected_reference else ()))
             clarification_plan = (None if clarification is None
                                   else clarification.response_plan)
+            failure_termination = clarification_failure_termination(clarification_state)
+            if (clarification_plan is not None and self._missing_property_subject is not None
+                    and failure_termination == TERMINATION_CLARIFY_MISSING_BINDING):
+                from pure_integer_ai.experiments.trained_property_repair import adopt_property_clarification
+                clarification_plan = adopt_property_clarification(
+                    clarification_plan, clarification_state, self._missing_property_subject)
             clarification_surface = ("" if clarification_plan is None
                                      else clarification_plan.surface())
             clarification_payload = (None if clarification is None else
                 clarification_generation_payload(
                     clarification, _response_plan_connector_key(clarification_plan)))
-            failure_termination = clarification_failure_termination(clarification_state)
             failed = clarification_state.with_(
                 frontier=(),
                 termination=failure_termination,
@@ -7143,6 +7179,12 @@ class TrainedGraphQueryBridge:
             if len(expander.generic_response_generations) == 1:
                 generic = expander.generic_response_generations[0]
                 response_plan = generic_reference_plan
+                property_subject_open = False
+                if self._missing_property_subject is not None and not generic.graph_surfaces and not state.conflict_open:
+                    from pure_integer_ai.experiments.trained_property_repair import adopt_property_clarification
+                    bound_plan = adopt_property_clarification(response_plan, state, self._missing_property_subject)
+                    property_subject_open = bound_plan is not response_plan
+                    response_plan = bound_plan
                 unknown_surface = response_plan.surface()
                 # Generic UNKNOWN is a completed, evidence-backed dialogue
                 # act, not a factual answer and not an unresolved routing
@@ -7150,12 +7192,12 @@ class TrainedGraphQueryBridge:
                 # shared QueryState an explicit non-factual terminal state.
                 state = state.with_(
                     termination=(TERMINATION_CLARIFY_MISSING_BINDING
-                        if unresolved_context_ready else (
+                        if unresolved_context_ready or property_subject_open else (
                             TERMINATION_CLARIFY_CONFLICT
                             if scoped_nonfactual_ready and state.conflict_open
                             else TERMINATION_DIALOGUE_UNKNOWN)),
                     required_slots_open=(max(1, state.required_slots_open)
-                        if unresolved_context_ready else state.required_slots_open),
+                        if unresolved_context_ready or property_subject_open else state.required_slots_open),
                     evidence_closed=0,
                     generation_ready=1,
                 )

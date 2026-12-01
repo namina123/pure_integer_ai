@@ -36,6 +36,12 @@ from pure_integer_ai.experiments.trained_property_question_graph import (
     property_input_view,
     select_property_fact,
 )
+from pure_integer_ai.experiments.trained_property_repair import (
+    PropertyRepairGrammar,
+    missing_subject_hypothesis,
+    pending_property,
+    recover_delivered_property,
+)
 from pure_integer_ai.experiments.trained_property_topic import (
     INTRODUCE,
     TrainedTopicGrammar,
@@ -257,3 +263,61 @@ def test_property_request_can_bind_preceding_explicit_title_in_same_turn() -> No
     assert tuple(value for _, start, end in request.layout for value in text[start:end]) == text
     for unsafe in ("她说过想谈谈《同一主题》好吗？属性是什么？", "属性是什么？谈谈《同一主题》好吗？"):
         assert graph.match(_codes(unsafe), (subject,)) is None
+
+
+def test_pending_property_requires_a_real_delivery_after_cold_reopen(tmp_path) -> None:
+    """历史问题本身只记录缺槽，续轮须有真实交付采用。"""
+    units = _codes("属性")
+    grammar = PropertyRepairGrammar((1,) * 32, ((_codes("是"), _codes("。")),))
+    graph = TrainedPropertyQuestionGraph(((units, ((ATTRIBUTE,), (LITERAL, *_codes("是什么？")))),), repair=grammar)
+    backend = SQLiteBackend(":memory:")
+    try:
+        context = make_train_context(backend)
+        runtime = KdConvStructureRuntime(context, course_rows=(
+            KdConvStructure(1, _codes("同一主题"), units, _codes("取值"), 1),))
+        database = tmp_path / "property-repair.sqlite3"
+        projector = TrainedInputStructureProjector(())
+        with TrainedDialogueMemoryGraph(database, input_projector=projector) as memory:
+            memory.user_property_hypothesis = partial(missing_subject_hypothesis, graph, runtime)
+            question = memory.append("属性是什么？", speaker_kind=1)
+            first = memory.intake.result_for_source(question.source).observation_ref
+            assert pending_property(memory, first, grammar)[0] == units
+            memory.append("补充对象。", speaker_kind=2)
+        with TrainedDialogueMemoryGraph(database, input_projector=projector) as memory:
+            reply = memory.append("是同一主题。", speaker_kind=1)
+            last = memory.intake.result_for_source(reply.source).observation_ref
+            assert grammar.subject_span(_codes("是同一主题。"), (_codes("同一主题"),))
+            assert recover_delivered_property(memory, last, grammar) is None
+    finally:
+        backend.close()
+
+
+def test_bare_topic_is_scoped_and_requires_its_trained_identity(tmp_path) -> None:
+    """无括号开场有独立的可回读来源，转述和切题后不能取用。"""
+    name = _codes("同一主题")
+    grammar = TrainedTopicGrammar(
+        (1,) * 32, ((_codes("《"), _codes("》")),), (_codes("谈谈"),), (_codes("好吗？"),),
+        (_codes("这"),), (_codes("哪年"),), (_codes("？"),), (_codes("如果"),),
+        clause_boundaries=(_codes("，"),), request_heads=(_codes("我想"),), neutral_clauses=(_codes("好"),),
+        bare_identity=(2,) * 32, bare_pairs=((_codes("看过"), _codes("吗？")),))
+    for text in ("她问过我看过同一主题吗？", "如果看过同一主题吗？"):
+        assert grammar.read(_codes(text), (name,)) is None
+    backend = SQLiteBackend(":memory:")
+    try:
+        context = make_train_context(backend)
+        runtime = KdConvStructureRuntime(context, course_rows=(
+            KdConvStructure(1, name, _codes("属性"), _codes("取值"), 1),))
+        path = tmp_path / "bare-topic.sqlite3"
+        projector = TrainedInputStructureProjector(())
+        with TrainedDialogueMemoryGraph(path, input_projector=projector) as memory:
+            memory.user_topic_hypothesis = partial(topic_hypothesis, grammar, runtime)
+            memory.append("好，看过同一主题吗？", speaker_kind=1)
+            memory.append("继续。", speaker_kind=2)
+        with TrainedDialogueMemoryGraph(path, input_projector=projector) as memory:
+            question = memory.append("属性是什么？", speaker_kind=1)
+            observation = memory.intake.result_for_source(question.source).observation_ref
+            assert recover_topic(memory, observation, grammar) is not None
+            changed = replace(grammar, bare_identity=(3,) * 32)
+            assert recover_topic(memory, observation, changed) is None
+    finally:
+        backend.close()

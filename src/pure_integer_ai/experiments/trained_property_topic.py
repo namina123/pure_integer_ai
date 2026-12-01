@@ -16,7 +16,7 @@ from pure_integer_ai.experiments.trained_property_aliases import ALIAS_EDGE, Tra
 from pure_integer_ai.storage.integer_codec import decode_integer_tuple, encode_integer_tuple
 
 
-TOPIC_GRAPH, TOPIC_SIGNAL = 93282, 93283
+TOPIC_GRAPH, TOPIC_SIGNAL, BARE_TOPIC_GRAPH = 93282, 93283, 93290
 INTRODUCE, CONTINUE = 1, 2
 HISTORY_TURNS = 6
 
@@ -44,6 +44,8 @@ class TrainedTopicGrammar:
     request_heads: tuple[tuple[int, ...], ...] = ()
     neutral_clauses: tuple[tuple[int, ...], ...] = ()
     aliases: TrainedPropertyAliases | None = None
+    bare_identity: tuple[int, ...] = ()
+    bare_pairs: tuple[tuple[tuple[int, ...], tuple[int, ...]], ...] = ()
 
     def bracketed_aliases(self, values):
         """只把完整标题括号里的别名作为主题引入候选。"""
@@ -51,6 +53,18 @@ class TrainedTopicGrammar:
             return {}
         return {surface: target for surface, target in self.aliases.matching(values)
                 if any(_contains(values, (*opening, *surface, *closing)) for opening, closing in self.brackets)}
+
+    def introduction_aliases(self, values):
+        """依据已挂载的样式选择候选，已知标题竞争仍交给原语法。"""
+        if self.aliases is None:
+            return {}
+        if self.bare_pairs and not self.has_title_brackets(values):
+            return dict(self.aliases.matching(values))
+        return self.bracketed_aliases(values)
+
+    def has_title_brackets(self, values):
+        """区分明确标题边界和无括号构造。"""
+        return any(_contains(values, mark) for pair in self.brackets for mark in pair)
 
     def _covers_introduction(self, prefix, cue, *, observed):
         """核对标题前的独立承接分句和发起短语是否完整覆盖输入。"""
@@ -71,6 +85,26 @@ class TrainedTopicGrammar:
                     offsets.update(end + len(mark) for mark in self.clause_boundaries
                                    if head[end:end + len(mark)] == mark)
         return False
+
+    def bare_introduction(self, values, subjects):
+        """读取完整的无括号主题构造及当前实体跨度。"""
+        if not self.bare_pairs or len(values) > 256 or self.has_title_brackets(values):
+            return None
+        matches = set()
+        for left, right in self.bare_pairs:
+            if values[-len(right):] != right:
+                continue
+            end = len(values) - len(right)
+            for subject in subjects:
+                start = end - len(subject)
+                if start < len(left) or values[start:end] != subject:
+                    continue
+                prefix = values[:start]
+                if (self._covers_introduction(prefix, left, observed=True)
+                        and not any(_contains(prefix, word) for word in self.blocked)
+                        and all(_contains(subject, other) for other in subjects)):
+                    matches.add((INTRODUCE, subject, (start, end)))
+        return next(iter(matches)) if len(matches) == 1 else None
 
     def read(self, values, subjects):
         """Return an explicit topic span or a referential question act."""
@@ -98,7 +132,10 @@ class TrainedTopicGrammar:
                     and not any(_contains(prefix, word) for word in self.blocked)
                     and (introduced or observed)):
                 return INTRODUCE, name, (name_start, end)
-        if subjects or any(_contains(values, marker) for pair in self.brackets for marker in pair):
+        bare = self.bare_introduction(values, subjects)
+        if bare is not None:
+            return bare
+        if subjects or self.has_title_brackets(values):
             return None
         if any(values[-len(stop):] == stop for stop in self.stops):
             end = len(values) - min(len(stop) for stop in self.stops if values[-len(stop):] == stop)
@@ -130,7 +167,26 @@ def read_topic_grammar(db):
         raise ValueError("incomplete property topic grammar")
     if (members[10] or members[11]) and not all(members[kind] for kind in (9, 10, 11)):
         raise ValueError("incomplete property topic scope")
-    return TrainedTopicGrammar(key, *(tuple(rows) for rows in members.values()), aliases=read_property_aliases(db))
+    bare, pairs = read_bare_topic_pairs(db, key)
+    return TrainedTopicGrammar(key, *(tuple(rows) for rows in members.values()), aliases=read_property_aliases(db),
+                               bare_identity=bare, bare_pairs=pairs)
+
+
+def read_bare_topic_pairs(db, topic_identity):
+    """冷校验有序词形、来源和父作用域图。"""
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='bare_topic_owner'").fetchone() is None:
+        return (), ()
+    source, key = (decode_integer_tuple(raw) for raw in db.execute("SELECT provenance,key FROM bare_topic_owner").fetchone())
+    rules = tuple(sorted(decode_integer_tuple(raw) for raw, in db.execute("SELECT key FROM bare_topic_pair")))
+    if (not rules or len(source) <= len(topic_identity) or source[:len(topic_identity)] != topic_identity
+            or key != topic_graph_digest(source, rules)):
+        raise ValueError("无括号主题图或父主题身份不一致")
+    pairs = tuple(unpack_record(rule, BARE_TOPIC_GRAPH) for rule in rules)
+    if any(len(parts) != 2 or any(not 1 <= len(part) <= 32 or any(
+            value > 0x10FFFF or 0xD800 <= value <= 0xDFFF for value in part)
+                                  for part in parts) for parts in pairs):
+        raise ValueError("无括号主题图的词形成员非法")
+    return key, pairs
 
 
 def topic_hypothesis(grammar, runtime, structure, source):
@@ -142,7 +198,7 @@ def topic_hypothesis(grammar, runtime, structure, source):
         return None
     values = structure.token_values
     names = matching_subjects(runtime, values)
-    aliases = grammar.bracketed_aliases(values)
+    aliases = grammar.introduction_aliases(values)
     recognized = grammar.read(values, tuple(sorted(set(names) | aliases.keys())))
     if recognized is None:
         return None
@@ -163,7 +219,9 @@ def topic_hypothesis(grammar, runtime, structure, source):
         if len(candidates) != 1:
             return None
         subject, = candidates
-    signal = pack_record(TOPIC_SIGNAL, (kind,), grammar.identity, source.stable_key(), subject, span, *alias_edge)
+    bare_source = ((pack_record(BARE_TOPIC_GRAPH, grammar.bare_identity),)
+                   if kind == INTRODUCE and not grammar.has_title_brackets(values) else ())
+    signal = pack_record(TOPIC_SIGNAL, (kind,), grammar.identity, source.stable_key(), subject, span, *alias_edge, *bare_source)
     candidate = pack_record(MEMORY_CANDIDATE_VERSION, (MEMORY_CATEGORY_USER_TOPIC,), signal)
     return HypothesisIntakeDraft(signal, (TOPIC_SIGNAL, kind), candidate, signal, EVIDENCE_UNKNOWN,
                                  reason_key=(TOPIC_SIGNAL, kind), detail=signal)
@@ -188,7 +246,7 @@ def recover_topic(memory, current, grammar):
             return None
         item, = candidates
         category, signal = unpack_record(item.candidate_key, MEMORY_CANDIDATE_VERSION)
-        (kind,), graph, source, subject, span, *alias_edges = unpack_record(signal, TOPIC_SIGNAL)
+        (kind,), graph, source, subject, span, *forms = unpack_record(signal, TOPIC_SIGNAL)
         ref = MemoryObjectRef.from_stable_key(observed.observation_key)
         witnesses = tuple(evidence[key] for key in item.evidence_keys if key in evidence)
         if (category != (MEMORY_CATEGORY_USER_TOPIC,) or graph != grammar.identity
@@ -198,12 +256,16 @@ def recover_topic(memory, current, grammar):
                 or len(witnesses) != 1 or witnesses[0].source_ref != observed.source_ref
                 or witnesses[0].detail != signal or witnesses[0].stance != EVIDENCE_UNKNOWN):
             return None
-        if alias_edges:
-            if len(alias_edges) != 1 or grammar.aliases is None or kind != INTRODUCE:
+        if forms:
+            if kind != INTRODUCE or any(not member for member in forms):
                 return None
-            model, surface = unpack_record(alias_edges[0], ALIAS_EDGE)
-            if (model != grammar.aliases.identity or grammar.aliases.target(surface) != subject
-                    or span[1] - span[0] != len(surface)):
+            if forms[0][0] == ALIAS_EDGE:
+                model, surface = unpack_record(forms.pop(0), ALIAS_EDGE)
+                if (grammar.aliases is None or model != grammar.aliases.identity
+                        or grammar.aliases.target(surface) != subject or span[1] - span[0] != len(surface)):
+                    return None
+            if forms and (not grammar.bare_identity or forms != [
+                    pack_record(BARE_TOPIC_GRAPH, grammar.bare_identity)]):
                 return None
         observations.append(replace(observed, hypothesis_keys=(item.hypothesis_key,)))
         admitted.append(item)
