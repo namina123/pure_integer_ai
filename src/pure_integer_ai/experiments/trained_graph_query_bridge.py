@@ -3546,7 +3546,7 @@ class TrainedGraphQueryBridge:
         property_request = None
         graph = getattr(self, "property_question_graph", None)
         if graph is not None:
-            from pure_integer_ai.experiments.trained_property_question_graph import matching_subjects
+            from pure_integer_ai.experiments.trained_property_question_graph import has_property_subject_mention
             values = input_structure.token_values
             if (self._kdconv_query_propositions or input_structure.operation_keys
                     or input_structure.assertion_scope_bindings or input_structure.graph_object_keys
@@ -3556,7 +3556,7 @@ class TrainedGraphQueryBridge:
             if property_request is None or property_request.subject:
                 return (self._restore_property_subject_reply(input_structure, graph)
                         if graph.repair is not None else input_structure)
-            if matching_subjects(self.kdconv_runtime, values):
+            if has_property_subject_mention(graph, self.kdconv_runtime, values):
                 return input_structure
         # The same canonical topic binding is needed before Memory.append as
         # it is during query().  Before append there is no current Observation

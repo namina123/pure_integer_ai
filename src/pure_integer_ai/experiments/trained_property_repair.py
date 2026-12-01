@@ -69,15 +69,15 @@ def repair_scope(structure):
 
 def missing_subject_hypothesis(graph, runtime, structure, source):
     """只为已经完整读出、缺明确主体的属性请求生成开放假设。"""
-    from pure_integer_ai.experiments.trained_property_question_graph import matching_subjects
+    from pure_integer_ai.experiments.trained_property_question_graph import has_property_subject_mention
 
     if not repair_scope(structure):
         return None
     values = structure.token_values
-    if matching_subjects(runtime, values):
+    if has_property_subject_mention(graph, runtime, values):
         return None
     request = graph.match(values, ())
-    if request is None or request.subject:
+    if request is None or request.subject or request.topic_domain:
         return None
     signal = pack_record(MISSING_SUBJECT, graph.repair.identity, source.stable_key(), request.attribute,
                          pack_record(REPAIR_FRAME, *request.layout), (len(values),))

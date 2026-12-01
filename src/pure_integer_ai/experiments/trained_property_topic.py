@@ -13,6 +13,9 @@ from pure_integer_ai.cognition.understanding.query_memory_candidates import (
 )
 from pure_integer_ai.cognition.understanding.query_open_roles import pack_record, unpack_record
 from pure_integer_ai.experiments.trained_property_aliases import ALIAS_EDGE, TrainedPropertyAliases, read_property_aliases
+from pure_integer_ai.experiments.trained_property_context import (
+    TOPIC_REFERENCE, TrainedTopicReferences, read_topic_references, topic_in_domain,
+)
 from pure_integer_ai.storage.integer_codec import decode_integer_tuple, encode_integer_tuple
 
 
@@ -46,6 +49,7 @@ class TrainedTopicGrammar:
     aliases: TrainedPropertyAliases | None = None
     bare_identity: tuple[int, ...] = ()
     bare_pairs: tuple[tuple[tuple[int, ...], tuple[int, ...]], ...] = ()
+    references: TrainedTopicReferences | None = None
 
     def bracketed_aliases(self, values):
         """只把完整标题括号里的别名作为主题引入候选。"""
@@ -169,7 +173,8 @@ def read_topic_grammar(db):
         raise ValueError("incomplete property topic scope")
     bare, pairs = read_bare_topic_pairs(db, key)
     return TrainedTopicGrammar(key, *(tuple(rows) for rows in members.values()), aliases=read_property_aliases(db),
-                               bare_identity=bare, bare_pairs=pairs)
+                               bare_identity=bare, bare_pairs=pairs,
+                               references=read_topic_references(db, (*key, *bare)))
 
 
 def read_bare_topic_pairs(db, topic_identity):
@@ -200,11 +205,20 @@ def topic_hypothesis(grammar, runtime, structure, source):
     names = matching_subjects(runtime, values)
     aliases = grammar.introduction_aliases(values)
     recognized = grammar.read(values, tuple(sorted(set(names) | aliases.keys())))
-    if recognized is None:
+    reference = None
+    if (grammar.references is not None and not names and not aliases and not grammar.has_title_brackets(values)
+            and not any(_contains(values, word) for word in grammar.blocked)):
+        reference = grammar.references.match(values)
+    if reference is None and recognized is None:
         return None
-    kind, name, span = recognized
     subject = ()
-    alias_edge = ()
+    forms = ()
+    if reference is None:
+        kind, name, span = recognized
+    else:
+        domain, head, tail = reference
+        kind, span = CONTINUE, (0, len(head))
+        forms = (pack_record(TOPIC_REFERENCE, grammar.references.identity, (domain,), head, tail),)
     if kind == INTRODUCE:
         target = aliases.get(name)
         if target and name in names:
@@ -212,16 +226,16 @@ def topic_hypothesis(grammar, runtime, structure, source):
         if target:
             candidates = {target for fact in runtime.page_in_for_graph_object_keys((target,))
                           if subject_binding(fact).filler.stable_key() == target}
-            alias_edge = (pack_record(ALIAS_EDGE, grammar.aliases.identity, name),)
+            forms = (pack_record(ALIAS_EDGE, grammar.aliases.identity, name),)
         else:
             candidates = {subject_binding(fact).filler.stable_key() for fact in runtime.page_in_for_values(name)
                           if tuple(map(ord, subject_binding(fact).surface)) == name}
         if len(candidates) != 1:
             return None
         subject, = candidates
-    bare_source = ((pack_record(BARE_TOPIC_GRAPH, grammar.bare_identity),)
-                   if kind == INTRODUCE and not grammar.has_title_brackets(values) else ())
-    signal = pack_record(TOPIC_SIGNAL, (kind,), grammar.identity, source.stable_key(), subject, span, *alias_edge, *bare_source)
+        if not grammar.has_title_brackets(values):
+            forms += (pack_record(BARE_TOPIC_GRAPH, grammar.bare_identity),)
+    signal = pack_record(TOPIC_SIGNAL, (kind,), grammar.identity, source.stable_key(), subject, span, *forms)
     candidate = pack_record(MEMORY_CANDIDATE_VERSION, (MEMORY_CATEGORY_USER_TOPIC,), signal)
     return HypothesisIntakeDraft(signal, (TOPIC_SIGNAL, kind), candidate, signal, EVIDENCE_UNKNOWN,
                                  reason_key=(TOPIC_SIGNAL, kind), detail=signal)
@@ -240,7 +254,8 @@ def recover_topic(memory, current, grammar):
     hypotheses = {row.hypothesis_key: row for row in active.hypotheses if row.hypothesis_kind[0] == TOPIC_SIGNAL}
     evidence = {row.evidence_key: row for row in active.evidence if row.hypothesis_key in hypotheses}
     observations, admitted, supports = [], [], []
-    for observed in reversed(active.observations):
+    domain = 0
+    for observed in sorted(active.observations, key=lambda row: row.turn_seq, reverse=True):
         candidates = tuple(hypotheses[key] for key in observed.hypothesis_keys if key in hypotheses)
         if len(candidates) != 1 or observed.speaker_kind != 1:
             return None
@@ -256,7 +271,15 @@ def recover_topic(memory, current, grammar):
                 or len(witnesses) != 1 or witnesses[0].source_ref != observed.source_ref
                 or witnesses[0].detail != signal or witnesses[0].stance != EVIDENCE_UNKNOWN):
             return None
-        if forms:
+        if forms and kind == CONTINUE:
+            if len(forms) != 1 or not forms[0] or forms[0][0] != TOPIC_REFERENCE or grammar.references is None:
+                return None
+            model, (declared,), head, tail = unpack_record(forms[0], TOPIC_REFERENCE)
+            if (model != grammar.references.identity or tuple(span) != (0, len(head))
+                    or not grammar.references.licenses(declared, head, tail) or domain not in (0, declared)):
+                return None
+            domain = declared
+        elif forms:
             if kind != INTRODUCE or any(not member for member in forms):
                 return None
             if forms[0][0] == ALIAS_EDGE:
@@ -271,6 +294,8 @@ def recover_topic(memory, current, grammar):
         admitted.append(item)
         supports.extend(witnesses)
         if kind == INTRODUCE:
+            if domain and not topic_in_domain(subject, domain):
+                return None
             return subject, MemoryActiveStructures(tuple(reversed(observations)),
                 tuple(sorted(admitted, key=lambda row: row.hypothesis_key)),
                 tuple(sorted(supports, key=lambda row: row.evidence_key)))

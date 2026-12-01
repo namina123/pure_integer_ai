@@ -27,6 +27,7 @@ from pure_integer_ai.experiments.kdconv_structure_bridge import (
 from pure_integer_ai.experiments.train_context import make_train_context
 from pure_integer_ai.experiments.trained_dialogue_memory_graph import TrainedDialogueMemoryGraph
 from pure_integer_ai.experiments.trained_property_aliases import TrainedPropertyAliases
+from pure_integer_ai.experiments.trained_property_context import TrainedTopicReferences
 from pure_integer_ai.experiments.trained_property_question_graph import (
     ATTRIBUTE,
     LITERAL,
@@ -319,5 +320,76 @@ def test_bare_topic_is_scoped_and_requires_its_trained_identity(tmp_path) -> Non
             assert recover_topic(memory, observation, grammar) is not None
             changed = replace(grammar, bare_identity=(3,) * 32)
             assert recover_topic(memory, observation, changed) is None
+    finally:
+        backend.close()
+
+
+def test_property_lead_covers_only_a_complete_following_question() -> None:
+    """承接分句只在前侧消费，重复整句可与局部组合读法同解。"""
+    prop = _codes("属性")
+    lead = _codes("收到，")
+    body = ((ATTRIBUTE,), (LITERAL, *_codes("是什么？")))
+    graph = TrainedPropertyQuestionGraph(((prop, body), (prop, ((LITERAL, *lead), *body))),
+                                         request_leads=(lead,))
+    units = _codes("收到，属性是什么？")
+    result = graph.match(units, ())
+    assert result.layout == ((LITERAL, 0, len(lead)), (ATTRIBUTE, len(lead), len(lead) + len(prop)),
+                             (LITERAL, len(lead) + len(prop), len(units)))
+    for text in ("如果收到，属性是什么？", "属性是什么？收到，", "收到，属性"):
+        assert graph.match(_codes(text), ()) is None
+
+
+def test_domain_reference_requires_compatible_ordered_topic_after_reopen(tmp_path) -> None:
+    """已训练的指称头尾可复用，域冲突、换题、引述及身份变化阻断恢复。"""
+    first, second, prop = map(_codes, ("第一个主题", "另一个主题", "属性"))
+    head, tail = map(_codes, ("此作品", "说的是什么？"))
+    references = TrainedTopicReferences((3,) * 32, ((1, head),), ((1, tail),))
+    grammar = TrainedTopicGrammar(
+        (1,) * 32, ((_codes("《"), _codes("》")),), (_codes("谈谈"),), (_codes("好吗？"),),
+        (_codes("这"),), (_codes("什么"),), (_codes("？"),), (_codes("「"),),
+        clause_boundaries=(_codes("，"),), request_heads=(_codes("先"),), neutral_clauses=(_codes("好"),),
+        references=references)
+    backend = SQLiteBackend(":memory:")
+    try:
+        context = make_train_context(backend)
+        KdConvStructureRuntime(context, course_rows=(
+            KdConvStructure(1, first, prop, _codes("取值甲"), 1),
+            KdConvStructure(2, second, prop, _codes("取值乙"), 1)))
+        runtime = KdConvStructureRuntime(context, materialize=False)
+        db = tmp_path / "domain-reference.sqlite3"
+        projector = TrainedInputStructureProjector(())
+        bridge = partial(topic_hypothesis, grammar, runtime)
+        with TrainedDialogueMemoryGraph(db, input_projector=projector) as memory:
+            memory.user_topic_hypothesis = bridge
+            memory.append("谈谈《第一个主题》好吗？", speaker_kind=1)
+            memory.append("此作品说的是什么？", speaker_kind=1)
+        with TrainedDialogueMemoryGraph(db, input_projector=projector) as memory:
+            memory.user_topic_hypothesis = bridge
+            question = memory.append("属性是什么？", speaker_kind=1)
+            obs = memory.intake.result_for_source(question.source).observation_ref
+            topic, use = recover_topic(memory, obs, grammar)
+            assert [row.turn_seq for row in use.observations] == [1, 2]
+            assert len(use.hypotheses) == len(use.evidence) == 2
+            assert recover_topic(memory, obs, replace(grammar, references=replace(references, identity=(4,) * 32))) is None
+            field = ((LITERAL, *head), (ATTRIBUTE, *tail))
+            graph = TrainedPropertyQuestionGraph(((prop, field),), grammar, request_joins=(_codes("？"),))
+            matched = graph.match((*head, *tail), ())
+            assert matched.topic_domain == 1
+            assert select_property_fact(runtime, matched, topic) is not None
+            for name, compatible in ((first, True), (second, False)):
+                title = "".join(map(chr, name))
+                values = _codes(f"谈谈《{title}》好吗？此作品说的是什么？")
+                joined = graph.match(values, (name,))
+                assert (joined.subject, joined.topic_domain) == (name, 1)
+                assert (select_property_fact(runtime, joined) is not None) == compatible
+
+            for introduction, middle in (("第一个主题", "「此作品说的是什么？」"),
+                                         ("第一个主题", "此作品和另一个主题说的是什么？"),
+                                         ("另一个主题", "此作品说的是什么？")):
+                memory.append(f"谈谈《{introduction}》好吗？", speaker_kind=1)
+                memory.append(middle, speaker_kind=1)
+                question = memory.append("属性是什么？", speaker_kind=1)
+                obs = memory.intake.result_for_source(question.source).observation_ref
+                assert recover_topic(memory, obs, grammar) is None
     finally:
         backend.close()
