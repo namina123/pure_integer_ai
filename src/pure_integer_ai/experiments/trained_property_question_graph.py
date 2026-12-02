@@ -24,6 +24,7 @@ from pure_integer_ai.experiments.trained_property_context import (
     read_property_leads, read_property_topic_continuations, topic_in_domain,
 )
 from pure_integer_ai.experiments.trained_property_repair import PropertyRepairGrammar, read_property_repair
+from pure_integer_ai.experiments.trained_property_statement import TrainedPropertyStatements, read_property_statements
 from pure_integer_ai.experiments.trained_property_topic import INTRODUCE, TrainedTopicGrammar, read_topic_grammar
 from pure_integer_ai.storage.integer_codec import decode_integer_tuple, encode_integer_tuple
 
@@ -74,6 +75,7 @@ class TrainedPropertyQuestionGraph:
     repair: PropertyRepairGrammar | None = None
     request_leads: tuple[tuple[int, ...], ...] = ()
     constructions: TrainedPropertyConstructions | None = None
+    statements: TrainedPropertyStatements | None = None
 
     @property
     def aliases(self):
@@ -224,6 +226,8 @@ def read_property_question_graph(path):
         repair_parent = (*digest, *constructions.identity) if constructions is not None else digest
         repair = read_property_repair(db, repair_parent)
         continuations = read_property_topic_continuations(db, tuple(repair_parent))
+        statement_parent = (*repair_parent, *topic_grammar.identity) if topic_grammar is not None else ()
+        statements = read_property_statements(db, statement_parent)
         if continuations is not None:
             if topic_grammar is None:
                 raise ValueError("属性追问语境缺少父主题图")
@@ -231,7 +235,8 @@ def read_property_question_graph(path):
     identity = decode_integer_tuple(provenance)
     if not identity or not keys or digest != graph_digest(identity, keys):
         raise ValueError("trained property question graph identity differs")
-    return TrainedPropertyQuestionGraph(tuple(_read_frame(key) for key in keys), topic_grammar, joins, repair, leads, constructions)
+    return TrainedPropertyQuestionGraph(
+        tuple(_read_frame(key) for key in keys), topic_grammar, joins, repair, leads, constructions, statements)
 
 
 def _read_property_joins(db, grammar):
@@ -321,7 +326,7 @@ def select_property_fact(runtime, request, topic=()):
     return None
 
 
-def property_input_view(structure, projector, fact, request, *, subject_proof=()):
+def property_input_view(structure, projector, fact, request, *, subject_proof=(), statement_proof=()):
     """Bind the fact and preserve the trained syntax's entire scope."""
     key = fact.proposition.stable_key()
     projected = projector.project(structure.token_values)
@@ -344,6 +349,8 @@ def property_input_view(structure, projector, fact, request, *, subject_proof=()
         span_layout += (request.construction_key,)
     if subject_proof:
         span_layout += (subject_proof,)
+    if statement_proof:
+        span_layout += (statement_proof,)
     carrier = pack_record(FRAME, (NAMESPACE, 1 if request.subject else 3), request.attribute, *span_layout)
     selected = InputRelationCandidate(key, fact.predicate.stable_key(),
         relation.relation_structure_key(), carrier,

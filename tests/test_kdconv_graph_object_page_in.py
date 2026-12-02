@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import replace
 import json
 from functools import partial
@@ -57,6 +58,13 @@ from pure_integer_ai.experiments.trained_property_repair import (
     pending_property,
     recover_delivered_property,
     repaired_property,
+)
+from pure_integer_ai.experiments.trained_property_statement import (
+    TrainedPropertyStatements,
+    check_statement_fact,
+    property_context_hypothesis,
+    read_statement_question,
+    statement_dependencies,
 )
 from pure_integer_ai.experiments.trained_property_topic import (
     INTRODUCE,
@@ -569,3 +577,75 @@ def test_property_question_continuation_preserves_topic_after_cold_reopen(tmp_pa
                 assert recover_topic(memory, ref, grammar) is None
     finally:
         backend.close()
+
+
+def test_statement_checks_a_unique_property_of_the_independently_selected_subject():
+    """命中值不能解除主体、属域或同属性命题竞争。"""
+    first, second, unique, conflict, address, hours = map(
+        _codes, ("甲项地点", "乙项地点", "地点甲", "地点乙", "地址", "开放时间"))
+    shape = ((3,), address, _codes("地址是"), (), _codes("，"))
+    graph = TrainedPropertyQuestionGraph(
+        ((hours, ((ATTRIBUTE,), (LITERAL, *_codes("是什么？")))),),
+        statements=TrainedPropertyStatements((1,) * 32, (shape,)),
+    )
+    projector = TrainedInputStructureProjector(())
+    with closing(SQLiteBackend(":memory:")) as backend:
+        context = make_train_context(backend)
+        KdConvStructureRuntime(context, course_rows=(
+            KdConvStructure(3, first, address, unique, 1),
+            KdConvStructure(3, first, hours, _codes("午后"), 1),
+            KdConvStructure(3, second, address, unique, 1),
+            KdConvStructure(3, second, address, conflict, 1),
+            KdConvStructure(1, first, address, unique, 1),
+        ))
+        runtime = KdConvStructureRuntime(context, materialize=False)
+        structure = projector.project(_codes("地址是地点甲，开放时间是什么？"))
+        reading = read_statement_question(graph, runtime, structure)
+        assert reading is not None
+        assert reading.span == (3, 6, 7)
+        assert reading.request.layout[0] == (LITERAL, 0, 7)
+        assert reading.request.layout[-1][-1] == len(structure.token_values)
+
+        first_topic, second_topic, wrong_domain = (
+            entity_identity(SourceRef(SOURCE_KIND, domain, 1, GLOBAL_OWNER_SCOPE, VersionBundle()),
+                            (1, _positive(name))).stable_key()
+            for domain, name in ((3, first), (3, second), (1, first))
+        )
+        signal = reading.signal((9,))
+        proof = check_statement_fact(runtime, first_topic, structure, reading, signal)
+        assert proof is not None
+        assert check_statement_fact(runtime, second_topic, structure, reading, signal) is None
+        assert check_statement_fact(runtime, wrong_domain, structure, reading, signal) is None
+        wrong = projector.project(_codes("地址是地点乙，开放时间是什么？"))
+        assert check_statement_fact(runtime, first_topic, wrong, reading, signal) is None
+        for raw in ("开放时间是什么？地址是地点甲。", "「地址是地点甲，开放时间是什么？」",
+                    "地址是地点甲，乙项地点的开放时间是什么？"):
+            assert read_statement_question(graph, runtime, projector.project(_codes(raw))) is None
+
+
+def test_statement_observation_requires_the_current_source_after_reopen(tmp_path):
+    """等长值的另一输入不能采用同结构的原用户 O/H/E。"""
+    address, hours = map(_codes, ("地址", "开放时间"))
+    shape = ((3,), address, _codes("地址是"), (), _codes("，"))
+    graph = TrainedPropertyQuestionGraph(
+        ((hours, ((ATTRIBUTE,), (LITERAL, *_codes("是什么？")))),),
+        statements=TrainedPropertyStatements((1,) * 32, (shape,)),
+    )
+    projector = TrainedInputStructureProjector(())
+    database = tmp_path / "statement-current.sqlite3"
+    original = "地址是地点甲，开放时间是什么？"
+    changed = _codes("地址是地点乙，开放时间是什么？")
+    original_values = _codes(original)
+    with closing(SQLiteBackend(":memory:")) as backend:
+        runtime = KdConvStructureRuntime(make_train_context(backend), materialize=False)
+        with TrainedDialogueMemoryGraph(database, input_projector=projector) as memory:
+            memory.user_property_hypothesis = partial(property_context_hypothesis, graph, runtime)
+            appended = memory.append(original, speaker_kind=1)
+            observation = memory.intake.result_for_source(appended.source).observation_ref
+        reading = read_statement_question(graph, runtime, projector.project(original_values))
+        assert reading is not None and reading == read_statement_question(graph, runtime, projector.project(changed))
+    signal = reading.signal(appended.source.stable_key())
+    with TrainedDialogueMemoryGraph(database, input_projector=projector) as memory:
+        found = statement_dependencies(memory, observation, original_values, signal)
+        assert found is not None and len(evidence_keys(found)) == 3
+        assert statement_dependencies(memory, observation, changed, signal) is None

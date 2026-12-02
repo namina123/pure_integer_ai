@@ -1616,7 +1616,11 @@ class TrainedGraphQueryBridge:
                         self.memory.user_topic_hypothesis = partial(
                             topic_hypothesis, self.property_question_graph.topic_grammar, self.kdconv_runtime,
                             property_graph=self.property_question_graph)
-                    if self.property_question_graph.repair is not None:
+                    if self.property_question_graph.statements is not None:
+                        from pure_integer_ai.experiments.trained_property_statement import property_context_hypothesis
+                        self.memory.user_property_hypothesis = partial(
+                            property_context_hypothesis, self.property_question_graph, self.kdconv_runtime)
+                    elif self.property_question_graph.repair is not None:
                         from pure_integer_ai.experiments.trained_property_repair import missing_subject_hypothesis
                         self.memory.user_property_hypothesis = partial(
                             missing_subject_hypothesis, self.property_question_graph, self.kdconv_runtime)
@@ -3180,7 +3184,7 @@ class TrainedGraphQueryBridge:
                     matches.add(binding)
         return tuple(sorted(matches, key=lambda item: item.stable_key()))
 
-    def _apply_trained_property_question(self, structure, request, *, topic=()):
+    def _apply_trained_property_question(self, structure, request, *, topic=(), statement_proof=()):
         """以已定主体查询 Core，并在有简称竞争时保留具体授权跨度。"""
         from pure_integer_ai.experiments.trained_property_question_graph import (
             property_input_view, select_property_fact, subject_binding,
@@ -3198,7 +3202,8 @@ class TrainedGraphQueryBridge:
                     return structure
         if selected.proposition.stable_key() not in self.kdconv_fact_index:
             self._register_kdconv_facts((selected,))
-        view = property_input_view(structure, self.input_projector, selected, request, subject_proof=proof)
+        view = property_input_view(structure, self.input_projector, selected, request,
+                                   subject_proof=proof, statement_proof=statement_proof)
         self._kdconv_query_propositions = {selected.proposition.stable_key()}
         if topic:
             self._restored_factual_topic_keys = (topic,)
@@ -3236,6 +3241,35 @@ class TrainedGraphQueryBridge:
         result = self._apply_trained_property_question(structure, request)
         if result is not structure:
             self._user_property_topic = dependencies
+        return result
+
+    def _restore_property_statement(self, structure, graph):
+        """用原轮和已绑定主题的 O/H/E 授权有序的陈述与后问。"""
+        from pure_integer_ai.cognition.shared.memory_record_identity import observation_reference_source
+        from pure_integer_ai.experiments.trained_property_statement import (
+            check_statement_fact, read_statement_question, statement_dependencies, statement_topic,
+        )
+
+        current = self._input_observation_ref
+        if current is None:
+            return structure
+        reading = read_statement_question(graph, self.kdconv_runtime, structure)
+        if reading is None:
+            return structure
+        signal = reading.signal(observation_reference_source(current).stable_key())
+        observed = statement_dependencies(self.memory, current, structure.token_values, signal)
+        recovered = statement_topic(self.memory, current, graph) if observed is not None else None
+        if recovered is None:
+            return structure
+        topic, dependencies = recovered
+        evidence = check_statement_fact(self.kdconv_runtime, topic, structure, reading, signal)
+        if evidence is None:
+            return structure
+        result = self._apply_trained_property_question(
+            structure, reading.request, topic=topic, statement_proof=evidence.payload_key)
+        if result is not structure:
+            self._user_property_topic = _merge_memory_active_structures(dependencies, observed)
+            self._property_statement_evidence = evidence
         return result
 
     def _augment_kdconv_input(
@@ -3564,6 +3598,10 @@ class TrainedGraphQueryBridge:
                 return input_structure
             property_request = graph.match(values, ())
             if property_request is None or property_request.subject:
+                if property_request is None and graph.statements is not None:
+                    restored = self._restore_property_statement(input_structure, graph)
+                    if restored is not input_structure:
+                        return restored
                 return (self._restore_property_subject_reply(input_structure, graph)
                         if graph.repair is not None else input_structure)
             if has_property_subject_mention(graph, self.kdconv_runtime, values):
@@ -5249,6 +5287,7 @@ class TrainedGraphQueryBridge:
         self._restored_factual_topic_keys = ()
         self._user_property_topic = None
         self._missing_property_subject = None
+        self._property_statement_evidence = None
         self._fact_query_operations = ()
         self._dynamic_slot_question_roles = ()
         self._dynamic_slot_query_blocked = False
@@ -6833,6 +6872,10 @@ class TrainedGraphQueryBridge:
         # dict 只作为可重放 trace；真实发布承重回答从 ResponsePlan 渲染。若
         # plan 无法通过 postcheck（无结构证据/必填槽缺 token），则回答保持
         # None 由上层 fail-closed，不退回旧表层回放。
+        statement = self._property_statement_evidence
+        if (statement is not None and state.termination == TERMINATION_ANSWER_CLOSED
+                and state.best_candidate_key in self._kdconv_query_propositions):
+            state = state.with_(evidence=(*state.evidence, statement))
         response_plan = (
             self._response_plan_from_closed(
                 hops, concept_anchors, state.best_candidate_key, state,
