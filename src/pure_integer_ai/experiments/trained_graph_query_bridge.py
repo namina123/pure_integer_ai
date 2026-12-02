@@ -3180,15 +3180,24 @@ class TrainedGraphQueryBridge:
         return tuple(sorted(matches, key=lambda item: item.stable_key()))
 
     def _apply_trained_property_question(self, structure, request, *, topic=()):
+        """以已定主体查询 Core，并在有简称竞争时保留具体授权跨度。"""
         from pure_integer_ai.experiments.trained_property_question_graph import (
-            property_input_view, select_property_fact,
+            property_input_view, select_property_fact, subject_binding,
         )
         selected = select_property_fact(self.kdconv_runtime, request, topic)
         if selected is None:
             return structure
+        aliases = self.property_question_graph.aliases
+        proof = ()
+        if aliases is not None and request.subject:
+            subject = subject_binding(selected).filler.stable_key()
+            if aliases.competes(subject):
+                proof = aliases.subject_proof(request.subject, subject)
+                if not proof:
+                    return structure
         if selected.proposition.stable_key() not in self.kdconv_fact_index:
             self._register_kdconv_facts((selected,))
-        view = property_input_view(structure, self.input_projector, selected, request)
+        view = property_input_view(structure, self.input_projector, selected, request, subject_proof=proof)
         self._kdconv_query_propositions = {selected.proposition.stable_key()}
         if topic:
             self._restored_factual_topic_keys = (topic,)
@@ -3604,6 +3613,12 @@ class TrainedGraphQueryBridge:
             return input_structure
         topic = next(iter(topics))
         if property_request is not None:
+            if graph.topic_grammar is not None and graph.aliases is not None and graph.aliases.competes(topic):
+                from pure_integer_ai.experiments.trained_property_history import allows_delivered_property_subject
+
+                if not all(allows_delivered_property_subject(self.memory, context, graph.topic_grammar, topic)
+                           for context in contexts if any(is_subject(slot.role) for slot in context.slots)):
+                    return self._restore_user_property_topic(input_structure, property_request, graph)
             return self._apply_trained_property_question(input_structure, property_request, topic=topic)
         # A complete attribute cue for the linked topic outranks an entity
         # name that is only a proper subspan of that cue.  For example, the

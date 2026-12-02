@@ -12,7 +12,9 @@ from pure_integer_ai.cognition.understanding.query_memory_candidates import (
     MEMORY_CANDIDATE_VERSION, MEMORY_CATEGORY_USER_TOPIC,
 )
 from pure_integer_ai.cognition.understanding.query_open_roles import pack_record, unpack_record
-from pure_integer_ai.experiments.trained_property_aliases import ALIAS_EDGE, TrainedPropertyAliases, read_property_aliases
+from pure_integer_ai.experiments.trained_property_aliases import (
+    ALIAS_EDGE, SUBJECT_USE, TrainedPropertyAliases, read_property_aliases,
+)
 from pure_integer_ai.experiments.trained_property_context import (
     TOPIC_REFERENCE, TrainedTopicReferences, read_topic_references, topic_in_domain,
 )
@@ -53,17 +55,22 @@ class TrainedTopicGrammar:
 
     def bracketed_aliases(self, values):
         """只把完整标题括号里的别名作为主题引入候选。"""
+        return {surface: target for surface, target in self._alias_mentions(values).items()
+                if any(_contains(values, (*opening, *surface, *closing)) for opening, closing in self.brackets)}
+
+    def _alias_mentions(self, values):
+        """让冲突简称参与主题跨度识别，保留空绑定。"""
         if self.aliases is None:
             return {}
-        return {surface: target for surface, target in self.aliases.matching(values)
-                if any(_contains(values, (*opening, *surface, *closing)) for opening, closing in self.brackets)}
+        return {**dict(self.aliases.matching(values)),
+                **dict.fromkeys(self.aliases.conflicting_mentions(values), ())}
 
     def introduction_aliases(self, values):
         """依据已挂载的样式选择候选，已知标题竞争仍交给原语法。"""
         if self.aliases is None:
             return {}
         if self.bare_pairs and not self.has_title_brackets(values):
-            return dict(self.aliases.matching(values))
+            return self._alias_mentions(values)
         return self.bracketed_aliases(values)
 
     def has_title_brackets(self, values):
@@ -221,7 +228,7 @@ def topic_hypothesis(grammar, runtime, structure, source):
         forms = (pack_record(TOPIC_REFERENCE, grammar.references.identity, (domain,), head, tail),)
     if kind == INTRODUCE:
         target = aliases.get(name)
-        if target and name in names:
+        if (grammar.aliases is not None and grammar.aliases.conflicted(name)) or (target and name in names):
             return None
         if target:
             candidates = {target for fact in runtime.page_in_for_graph_object_keys((target,))
@@ -235,6 +242,11 @@ def topic_hypothesis(grammar, runtime, structure, source):
         subject, = candidates
         if not grammar.has_title_brackets(values):
             forms += (pack_record(BARE_TOPIC_GRAPH, grammar.bare_identity),)
+        if grammar.aliases is not None and grammar.aliases.competes(subject):
+            proof = grammar.aliases.subject_proof(name, subject)
+            if not proof:
+                return None
+            forms += (proof,)
     signal = pack_record(TOPIC_SIGNAL, (kind,), grammar.identity, source.stable_key(), subject, span, *forms)
     candidate = pack_record(MEMORY_CANDIDATE_VERSION, (MEMORY_CATEGORY_USER_TOPIC,), signal)
     return HypothesisIntakeDraft(signal, (TOPIC_SIGNAL, kind), candidate, signal, EVIDENCE_UNKNOWN,
@@ -279,14 +291,23 @@ def recover_topic(memory, current, grammar):
                     or not grammar.references.licenses(declared, head, tail) or domain not in (0, declared)):
                 return None
             domain = declared
-        elif forms:
-            if kind != INTRODUCE or any(not member for member in forms):
+        elif kind == INTRODUCE:
+            if any(not member for member in forms):
                 return None
-            if forms[0][0] == ALIAS_EDGE:
+            aliases = grammar.aliases
+            proof = forms.pop() if forms and forms[-1][0] == SUBJECT_USE else ()
+            surface = ()
+            if forms and forms[0][0] == ALIAS_EDGE:
                 model, surface = unpack_record(forms.pop(0), ALIAS_EDGE)
-                if (grammar.aliases is None or model != grammar.aliases.identity
-                        or grammar.aliases.target(surface) != subject or span[1] - span[0] != len(surface)):
+                if (aliases is None or model != aliases.identity
+                        or aliases.target(surface) != subject or span[1] - span[0] != len(surface)):
                     return None
+            if proof:
+                if (aliases is None or not aliases.licenses_subject_proof(proof, subject, width=span[1] - span[0])
+                        or (surface and proof != aliases.subject_proof(surface, subject))):
+                    return None
+            elif not surface and aliases is not None and aliases.competes(subject):
+                return None
             if forms and (not grammar.bare_identity or forms != [
                     pack_record(BARE_TOPIC_GRAPH, grammar.bare_identity)]):
                 return None

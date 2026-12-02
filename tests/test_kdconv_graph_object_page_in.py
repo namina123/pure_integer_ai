@@ -28,6 +28,9 @@ from pure_integer_ai.experiments.train_context import make_train_context
 from pure_integer_ai.experiments.trained_dialogue_memory_graph import TrainedDialogueMemoryGraph
 from pure_integer_ai.experiments.trained_property_aliases import TrainedPropertyAliases
 from pure_integer_ai.experiments.trained_property_context import TrainedTopicReferences
+from pure_integer_ai.experiments.trained_property_construction import (
+    ENDING, INTERROGATIVE, PROPERTY_WORD, PropertyConstruction, TrainedPropertyConstructions,
+)
 from pure_integer_ai.experiments.trained_property_question_graph import (
     ATTRIBUTE,
     LITERAL,
@@ -337,6 +340,34 @@ def test_property_lead_covers_only_a_complete_following_question() -> None:
                              (LITERAL, len(lead) + len(prop), len(units)))
     for text in ("如果收到，属性是什么？", "属性是什么？收到，", "收到，属性"):
         assert graph.match(_codes(text), ()) is None
+
+
+def test_trained_property_construction_keeps_roles_scope_and_exact_precedence() -> None:
+    """可替换的疑问词和语气必须遵守同一个有序角色结构。"""
+    prop, name = map(_codes, ("门票", "公园甲"))
+    parts = ((SUBJECT,), (PROPERTY_WORD, 1), (LITERAL, ord("要")), (INTERROGATIVE, 1), (ENDING, 1))
+    words = (
+        ((PROPERTY_WORD, 1), (_codes("票价"),)),
+        ((INTERROGATIVE, 1), tuple(map(_codes, ("多少元", "多少钱")))),
+        ((ENDING, 1), tuple(map(_codes, ("呢？", "啊？")))),
+    )
+    construction = PropertyConstruction(prop, 3, parts, (7,))
+    learned = TrainedPropertyConstructions((4,), words, (construction,))
+    graph = TrainedPropertyQuestionGraph((), request_leads=(_codes("哦，"),), constructions=learned)
+    text = "哦，公园甲票价要多少元啊？"
+    units = _codes(text)
+    request = graph.match(units, (name,))
+    assert (request.subject, request.attribute, request.topic_domain) == (name, prop, 3)
+    assert request.construction_key and request.layout[2] == (ATTRIBUTE, 5, 7)
+    assert tuple(value for _, a, b in request.layout for value in units[a:b]) == units
+    for invalid in ("公园甲要多少元票价啊？", "公园甲票价要多少元", "她问公园甲票价要多少元啊？"):
+        assert graph.match(_codes(invalid), (name,)) is None
+    competing = replace(construction, attribute=_codes("另一属性"), key=(8,))
+    ambiguous = replace(graph, constructions=replace(learned, rules=(construction, competing)))
+    assert ambiguous.match(units, (name,)) is None
+    exact = ((prop, ((SUBJECT,), (ATTRIBUTE, *_codes("票价")), (LITERAL, *_codes("要多少元啊？")))),)
+    trusted = replace(ambiguous, frames=exact)
+    assert trusted.match(units, (name,)).construction_key == ()
 
 
 def test_domain_reference_requires_compatible_ordered_topic_after_reopen(tmp_path) -> None:

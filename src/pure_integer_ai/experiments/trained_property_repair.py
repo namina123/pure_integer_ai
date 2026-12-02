@@ -180,14 +180,16 @@ def repaired_property(graph, runtime, memory, current, structure):
         return None
     values = structure.token_values
     names = set(matching_subjects(runtime, values))
-    aliases = graph.topic_grammar.aliases if graph.topic_grammar is not None else None
+    aliases = graph.aliases
     proposals = dict(aliases.matching(values)) if aliases is not None else {}
+    if aliases is not None:
+        names.update(aliases.conflicting_mentions(values))
     span = graph.repair.subject_span(values, names | proposals.keys())
     if span is None:
         return None
     name, start, end = span
     target = proposals.get(name, ())
-    if name in names and target:
+    if (aliases is not None and aliases.conflicted(name)) or (name in names and target):
         return None
     restored = recover_delivered_property(memory, current, graph.repair)
     if restored is None:
