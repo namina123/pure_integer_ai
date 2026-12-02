@@ -9,6 +9,7 @@ from pure_integer_ai.storage.integer_codec import decode_integer_tuple, encode_i
 
 
 PROPERTY_LEAD, TOPIC_REFERENCE = 93291, 93292
+TOPIC_PROPERTY = 93298
 REFERENCE_HEAD, REFERENCE_TAIL = 1, 2
 
 
@@ -81,6 +82,32 @@ def read_topic_references(db, topic_identity):
     if not heads or {domain for domain, _ in heads} != {domain for domain, _ in tails}:
         raise ValueError("域内指称的头尾成员未闭合")
     return TrainedTopicReferences(identity, tuple(heads), tuple(tails))
+
+
+@dataclass(frozen=True, slots=True)
+class TrainedPropertyTopicContinuations:
+    """保存同主题属性追问的来源身份与授权域。"""
+
+    identity: tuple[int, ...]
+    relations: tuple[tuple[int, tuple[int, ...]], ...]
+
+    def domains(self, attribute, required_domain=0):
+        """以当前完整问式的属性与域约束读取训练支持。"""
+        return tuple(domain for domain, prop in self.relations
+                     if prop == attribute and required_domain in (0, domain))
+
+
+def read_property_topic_continuations(db, question_identity):
+    """按父问式身份恢复跨轮追问关系的整数成员。"""
+    identity, members = _read_members(db, "topic_property", TOPIC_PROPERTY, question_identity)
+    if not identity:
+        return None
+    relations = []
+    for (domain,), prop in members:
+        if domain < 1 or not _valid_units(prop):
+            raise ValueError("属性追问的语境成员非法")
+        relations.append((domain, prop))
+    return TrainedPropertyTopicContinuations(identity, tuple(sorted(set(relations))))
 
 
 def topic_in_domain(subject, domain):

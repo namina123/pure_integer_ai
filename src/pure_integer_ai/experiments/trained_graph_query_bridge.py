@@ -1614,7 +1614,8 @@ class TrainedGraphQueryBridge:
                     if self.property_question_graph.topic_grammar is not None:
                         from pure_integer_ai.experiments.trained_property_topic import topic_hypothesis
                         self.memory.user_topic_hypothesis = partial(
-                            topic_hypothesis, self.property_question_graph.topic_grammar, self.kdconv_runtime)
+                            topic_hypothesis, self.property_question_graph.topic_grammar, self.kdconv_runtime,
+                            property_graph=self.property_question_graph)
                     if self.property_question_graph.repair is not None:
                         from pure_integer_ai.experiments.trained_property_repair import missing_subject_hypothesis
                         self.memory.user_property_hypothesis = partial(

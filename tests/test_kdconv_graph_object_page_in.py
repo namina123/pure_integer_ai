@@ -27,7 +27,9 @@ from pure_integer_ai.experiments.kdconv_structure_bridge import (
 from pure_integer_ai.experiments.train_context import make_train_context
 from pure_integer_ai.experiments.trained_dialogue_memory_graph import TrainedDialogueMemoryGraph
 from pure_integer_ai.experiments.trained_property_aliases import TrainedPropertyAliases
-from pure_integer_ai.experiments.trained_property_context import TrainedTopicReferences
+from pure_integer_ai.experiments.trained_property_context import (
+    TrainedPropertyTopicContinuations, TrainedTopicReferences,
+)
 from pure_integer_ai.experiments.trained_property_construction import (
     ENDING, INTERROGATIVE, PROPERTY_WORD, PropertyConstruction, TrainedPropertyConstructions,
 )
@@ -422,5 +424,51 @@ def test_domain_reference_requires_compatible_ordered_topic_after_reopen(tmp_pat
                 question = memory.append("属性是什么？", speaker_kind=1)
                 obs = memory.intake.result_for_source(question.source).observation_ref
                 assert recover_topic(memory, obs, grammar) is None
+    finally:
+        backend.close()
+
+
+def test_property_question_continuation_preserves_topic_after_cold_reopen(tmp_path) -> None:
+    """缺值问句可保留有域主题，撤去授权、换域或插入引述会中断。"""
+    name, other, prop, missing = map(_codes, ("甲项地点", "乙项作品", "地址", "票价"))
+    continuations = TrainedPropertyTopicContinuations((2,) * 32, ((3, missing),))
+    grammar = TrainedTopicGrammar(
+        (1,) * 32, ((_codes("《"), _codes("》")),), (_codes("谈谈"),), (_codes("好吗？"),),
+        (_codes("这"),), (_codes("什么"),), (_codes("？"),), (_codes("「"),),
+        property_continuations=continuations,
+    )
+    frames = ((missing, ((ATTRIBUTE,), (LITERAL, *_codes("如何？")))),)
+    graph = TrainedPropertyQuestionGraph(frames, grammar)
+    backend = SQLiteBackend(":memory:")
+    try:
+        context = make_train_context(backend)
+        KdConvStructureRuntime(context, course_rows=(
+            KdConvStructure(3, name, prop, _codes("值甲"), 1),
+            KdConvStructure(1, other, prop, _codes("值乙"), 1),
+        ))
+        runtime = KdConvStructureRuntime(context, materialize=False)
+        bridge = partial(topic_hypothesis, grammar, runtime, property_graph=graph)
+        projector = TrainedInputStructureProjector(())
+        db = tmp_path / "property-topic-continuation.sqlite3"
+        with TrainedDialogueMemoryGraph(db, input_projector=projector) as memory:
+            memory.user_topic_hypothesis = bridge
+            memory.append("谈谈《甲项地点》好吗？", speaker_kind=1)
+            memory.append("票价如何？", speaker_kind=1)
+        with TrainedDialogueMemoryGraph(db, input_projector=projector) as memory:
+            memory.user_topic_hypothesis = bridge
+            request = memory.append("地址是什么？", speaker_kind=1)
+            ref = memory.intake.result_for_source(request.source).observation_ref
+            subject, uses = recover_topic(memory, ref, grammar)
+            assert [row.turn_seq for row in uses.observations] == [1, 2]
+            assert len(uses.hypotheses) == len(uses.evidence) == 2
+            assert select_property_fact(runtime, graph.match(_codes("票价如何？"), ()), subject) is None
+            assert recover_topic(memory, ref, replace(grammar, property_continuations=None)) is None
+            for title, middle in (("乙项作品", "票价如何？"), ("甲项地点", "「票价如何？」"),
+                                  ("甲项地点", "票价如何？换一个话题。")):
+                memory.append(f"谈谈《{title}》好吗？", speaker_kind=1)
+                memory.append(middle, speaker_kind=1)
+                request = memory.append("地址是什么？", speaker_kind=1)
+                ref = memory.intake.result_for_source(request.source).observation_ref
+                assert recover_topic(memory, ref, grammar) is None
     finally:
         backend.close()

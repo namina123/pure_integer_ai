@@ -16,7 +16,8 @@ from pure_integer_ai.experiments.trained_property_aliases import (
     ALIAS_EDGE, SUBJECT_USE, TrainedPropertyAliases, read_property_aliases,
 )
 from pure_integer_ai.experiments.trained_property_context import (
-    TOPIC_REFERENCE, TrainedTopicReferences, read_topic_references, topic_in_domain,
+    TOPIC_PROPERTY, TOPIC_REFERENCE, TrainedPropertyTopicContinuations, TrainedTopicReferences,
+    read_topic_references, topic_in_domain,
 )
 from pure_integer_ai.storage.integer_codec import decode_integer_tuple, encode_integer_tuple
 
@@ -52,6 +53,7 @@ class TrainedTopicGrammar:
     bare_identity: tuple[int, ...] = ()
     bare_pairs: tuple[tuple[tuple[int, ...], tuple[int, ...]], ...] = ()
     references: TrainedTopicReferences | None = None
+    property_continuations: TrainedPropertyTopicContinuations | None = None
 
     def bracketed_aliases(self, values):
         """只把完整标题括号里的别名作为主题引入候选。"""
@@ -201,8 +203,8 @@ def read_bare_topic_pairs(db, topic_identity):
     return key, pairs
 
 
-def topic_hypothesis(grammar, runtime, structure, source):
-    """Record the topic act in the same Memory intake as the actual user input."""
+def topic_hypothesis(grammar, runtime, structure, source, *, property_graph=None):
+    """在本轮用户观察中记录有完整语法证据的主题动作。"""
     from pure_integer_ai.experiments.trained_property_question_graph import matching_subjects, subject_binding
 
     if (structure is None or structure.graph_object_keys or structure.assertion_scope_bindings
@@ -216,16 +218,28 @@ def topic_hypothesis(grammar, runtime, structure, source):
     if (grammar.references is not None and not names and not aliases and not grammar.has_title_brackets(values)
             and not any(_contains(values, word) for word in grammar.blocked)):
         reference = grammar.references.match(values)
-    if reference is None and recognized is None:
-        return None
     subject = ()
     forms = ()
-    if reference is None:
-        kind, name, span = recognized
-    else:
+    if reference is not None:
         domain, head, tail = reference
         kind, span = CONTINUE, (0, len(head))
         forms = (pack_record(TOPIC_REFERENCE, grammar.references.identity, (domain,), head, tail),)
+    elif recognized is not None:
+        kind, name, span = recognized
+    else:
+        from pure_integer_ai.experiments.trained_property_repair import repair_scope
+
+        continuations = grammar.property_continuations
+        if (property_graph is None or continuations is None or not repair_scope(structure)
+                or len(values) > 256 or names or grammar._alias_mentions(values)
+                or grammar.has_title_brackets(values) or any(_contains(values, word) for word in grammar.blocked)):
+            return None
+        request = property_graph.match(values, ())
+        if request is None or request.subject or not continuations.domains(request.attribute, request.topic_domain):
+            return None
+        kind, span = CONTINUE, (0, len(values))
+        forms = (pack_record(TOPIC_PROPERTY, continuations.identity, request.attribute, (request.topic_domain,),
+                             *request.layout),)
     if kind == INTRODUCE:
         target = aliases.get(name)
         if (grammar.aliases is not None and grammar.aliases.conflicted(name)) or (target and name in names):
@@ -253,6 +267,24 @@ def topic_hypothesis(grammar, runtime, structure, source):
                                  reason_key=(TOPIC_SIGNAL, kind), detail=signal)
 
 
+def _continuation_domains(grammar, form, span):
+    """按主题证据的类型恢复当前图授权的域集合。"""
+    if form and form[0] == TOPIC_REFERENCE and grammar.references is not None:
+        model, (domain,), head, tail = unpack_record(form, TOPIC_REFERENCE)
+        if (model == grammar.references.identity and span == (0, len(head))
+                and grammar.references.licenses(domain, head, tail)):
+            return {domain}
+    if form and form[0] == TOPIC_PROPERTY and grammar.property_continuations is not None:
+        from pure_integer_ai.experiments.trained_property_question_graph import covers_subjectless_request
+
+        model, attribute, (required,), *layout = unpack_record(form, TOPIC_PROPERTY)
+        continuations = grammar.property_continuations
+        if (model == continuations.identity and span[0] == 0 and 2 <= span[1] <= 256
+                and covers_subjectless_request(layout, span[1])):
+            return set(continuations.domains(attribute, required))
+    return set()
+
+
 def recover_topic(memory, current, grammar):
     """Follow consecutive admitted user acts back to an explicit, unique introduction."""
     from pure_integer_ai.experiments.trained_dialogue_memory_graph import MemoryActiveStructures
@@ -266,7 +298,7 @@ def recover_topic(memory, current, grammar):
     hypotheses = {row.hypothesis_key: row for row in active.hypotheses if row.hypothesis_kind[0] == TOPIC_SIGNAL}
     evidence = {row.evidence_key: row for row in active.evidence if row.hypothesis_key in hypotheses}
     observations, admitted, supports = [], [], []
-    domain = 0
+    domains = None
     for observed in sorted(active.observations, key=lambda row: row.turn_seq, reverse=True):
         candidates = tuple(hypotheses[key] for key in observed.hypothesis_keys if key in hypotheses)
         if len(candidates) != 1 or observed.speaker_kind != 1:
@@ -284,13 +316,12 @@ def recover_topic(memory, current, grammar):
                 or witnesses[0].detail != signal or witnesses[0].stance != EVIDENCE_UNKNOWN):
             return None
         if forms and kind == CONTINUE:
-            if len(forms) != 1 or not forms[0] or forms[0][0] != TOPIC_REFERENCE or grammar.references is None:
+            if len(forms) != 1:
                 return None
-            model, (declared,), head, tail = unpack_record(forms[0], TOPIC_REFERENCE)
-            if (model != grammar.references.identity or tuple(span) != (0, len(head))
-                    or not grammar.references.licenses(declared, head, tail) or domain not in (0, declared)):
+            allowed = _continuation_domains(grammar, forms[0], span)
+            domains = allowed if domains is None else domains.intersection(allowed)
+            if not domains:
                 return None
-            domain = declared
         elif kind == INTRODUCE:
             if any(not member for member in forms):
                 return None
@@ -315,7 +346,7 @@ def recover_topic(memory, current, grammar):
         admitted.append(item)
         supports.extend(witnesses)
         if kind == INTRODUCE:
-            if domain and not topic_in_domain(subject, domain):
+            if domains is not None and not any(topic_in_domain(subject, domain) for domain in domains):
                 return None
             return subject, MemoryActiveStructures(tuple(reversed(observations)),
                 tuple(sorted(admitted, key=lambda row: row.hypothesis_key)),

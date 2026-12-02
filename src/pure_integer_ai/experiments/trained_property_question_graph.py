@@ -20,7 +20,9 @@ from pure_integer_ai.experiments.trained_property_aliases import ALIAS_EDGE
 from pure_integer_ai.experiments.trained_property_construction import (
     ATTRIBUTE, LITERAL, SUBJECT, TrainedPropertyConstructions, read_property_constructions,
 )
-from pure_integer_ai.experiments.trained_property_context import read_property_leads, topic_in_domain
+from pure_integer_ai.experiments.trained_property_context import (
+    read_property_leads, read_property_topic_continuations, topic_in_domain,
+)
 from pure_integer_ai.experiments.trained_property_repair import PropertyRepairGrammar, read_property_repair
 from pure_integer_ai.experiments.trained_property_topic import INTRODUCE, TrainedTopicGrammar, read_topic_grammar
 from pure_integer_ai.storage.integer_codec import decode_integer_tuple, encode_integer_tuple
@@ -221,6 +223,11 @@ def read_property_question_graph(path):
         constructions = read_property_constructions(db, tuple(digest))
         repair_parent = (*digest, *constructions.identity) if constructions is not None else digest
         repair = read_property_repair(db, repair_parent)
+        continuations = read_property_topic_continuations(db, tuple(repair_parent))
+        if continuations is not None:
+            if topic_grammar is None:
+                raise ValueError("属性追问语境缺少父主题图")
+            topic_grammar = replace(topic_grammar, property_continuations=continuations)
     identity = decode_integer_tuple(provenance)
     if not identity or not keys or digest != graph_digest(identity, keys):
         raise ValueError("trained property question graph identity differs")
@@ -272,6 +279,15 @@ def without_property_facts(structure, fact_keys):
 
 def subject_binding(fact):
     return next(binding for binding in fact.bindings if binding.role.components[-2:] == (NAMESPACE, ROLE_SUBJECT))
+
+
+def covers_subjectless_request(layout, width):
+    """核对无主体问式从首字到末字的有序属性和连接跨度。"""
+    return (bool(layout)
+            and all(len(row) == 3 and row[0] in (ATTRIBUTE, LITERAL) and row[1] < row[2] for row in layout)
+            and layout[0][1] == 0 and layout[-1][2] == width
+            and all(left[2] == right[1] for left, right in zip(layout, layout[1:]))
+            and sum(row[0] == ATTRIBUTE for row in layout) == 1)
 
 
 def select_property_fact(runtime, request, topic=()):

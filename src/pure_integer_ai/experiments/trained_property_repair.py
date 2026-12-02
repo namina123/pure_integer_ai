@@ -89,7 +89,7 @@ def missing_subject_hypothesis(graph, runtime, structure, source):
 def pending_property(memory, observation, grammar, *, active=None):
     """从一个已声明用户话轮恢复唯一属性、覆盖跨度以及精确 O/H/E。"""
     from pure_integer_ai.experiments.trained_dialogue_memory_graph import MemoryActiveStructures
-    from pure_integer_ai.experiments.trained_property_question_graph import ATTRIBUTE, LITERAL
+    from pure_integer_ai.experiments.trained_property_question_graph import covers_subjectless_request
 
     key = observation.stable_key()
     if active is None:
@@ -108,11 +108,7 @@ def pending_property(memory, observation, grammar, *, active=None):
     if (category != (MEMORY_CATEGORY_PROPERTY_SUBJECT,) or identity != grammar.identity or not attribute
             or source != observation_reference_source(observation).stable_key()
             or len(witnesses) != 1 or witnesses[0].detail != signal or witnesses[0].stance != EVIDENCE_UNKNOWN
-            or witnesses[0].source_ref != observed.source_ref or not layout
-            or any(len(row) != 3 or row[0] not in (ATTRIBUTE, LITERAL) or row[1] >= row[2] for row in layout)
-            or layout[0][1] != 0 or layout[-1][2] != width
-            or any(a[2] != b[1] for a, b in zip(layout, layout[1:]))
-            or sum(row[0] == ATTRIBUTE for row in layout) != 1):
+            or witnesses[0].source_ref != observed.source_ref or not covers_subjectless_request(layout, width)):
         return None
     return attribute, MemoryActiveStructures(
         (replace(observed, hypothesis_keys=(hypothesis.hypothesis_key,)),), matches, witnesses)
