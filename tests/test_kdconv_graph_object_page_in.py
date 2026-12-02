@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 import json
 from functools import partial
+import sqlite3
 
 from pure_integer_ai.cognition.shared.identity import (
     GLOBAL_OWNER_SCOPE,
@@ -10,11 +11,17 @@ from pure_integer_ai.cognition.shared.identity import (
     VersionBundle,
     concept_identity,
 )
-from pure_integer_ai.cognition.shared.semantic_object import entity_identity
+from pure_integer_ai.cognition.shared.memory_event import MemoryObjectRef
+from pure_integer_ai.cognition.shared.query_state import ROOT_EMPTY, ROOT_EXPANDED, QueryRoot, QueryState
+from pure_integer_ai.cognition.shared.response_plan import (
+    ResponsePlan, ResponseRealization, ResponseSlot, response_act_identity,
+)
+from pure_integer_ai.cognition.shared.semantic_object import entity_identity, role_identity
 from pure_integer_ai.cognition.understanding.query_input_structure import (
     PROJECTION_FILLER,
     TrainedInputStructureProjector,
 )
+from pure_integer_ai.cognition.understanding.query_open_roles import pack_record
 from pure_integer_ai.cognition.understanding.query_relation_coverage import has_uncovered_closed_relation_modifier
 from pure_integer_ai.cognition.understanding.query_structure_adapter import RelationSurfaceStructureAdapter
 from pure_integer_ai.experiments.kdconv_structure_bridge import (
@@ -28,10 +35,11 @@ from pure_integer_ai.experiments.train_context import make_train_context
 from pure_integer_ai.experiments.trained_dialogue_memory_graph import TrainedDialogueMemoryGraph
 from pure_integer_ai.experiments.trained_property_aliases import TrainedPropertyAliases
 from pure_integer_ai.experiments.trained_property_context import (
-    TrainedPropertyTopicContinuations, TrainedTopicReferences,
+    TrainedPropertyTopicContinuations, TrainedTopicReferences, context_graph_digest,
 )
 from pure_integer_ai.experiments.trained_property_construction import (
-    ENDING, INTERROGATIVE, PROPERTY_WORD, PropertyConstruction, TrainedPropertyConstructions,
+    CONSTRUCTION, CONSTRUCTION_GRAPH, ENDING, INTERROGATIVE, PROPERTY_WORD, VALUE_REQUEST, WORD,
+    PropertyConstruction, TrainedPropertyConstructions, read_property_constructions,
 )
 from pure_integer_ai.experiments.trained_property_question_graph import (
     ATTRIBUTE,
@@ -44,9 +52,11 @@ from pure_integer_ai.experiments.trained_property_question_graph import (
 )
 from pure_integer_ai.experiments.trained_property_repair import (
     PropertyRepairGrammar,
+    evidence_keys,
     missing_subject_hypothesis,
     pending_property,
     recover_delivered_property,
+    repaired_property,
 )
 from pure_integer_ai.experiments.trained_property_topic import (
     INTRODUCE,
@@ -54,6 +64,10 @@ from pure_integer_ai.experiments.trained_property_topic import (
     recover_topic,
     topic_hypothesis,
 )
+from pure_integer_ai.experiments.trained_response_delivery import (
+    GenericResponseGeneration, record_generic_response_delivery,
+)
+from pure_integer_ai.storage.integer_codec import encode_integer_tuple
 from pure_integer_ai.storage.backend import SQLiteBackend
 
 
@@ -298,6 +312,56 @@ def test_pending_property_requires_a_real_delivery_after_cold_reopen(tmp_path) -
         backend.close()
 
 
+def test_delivered_property_repair_preserves_original_domain(tmp_path) -> None:
+    """重开后沿实际交付取回待补域，同属性的域外对象仍不可答。"""
+    attribute, first, second = map(_codes, ("属性", "甲项地点", "乙项作品"))
+    question, operator, ending = map(_codes, ("知道属性吗？", "知道", "吗？"))
+    constructions = TrainedPropertyConstructions(
+        (2,), (((VALUE_REQUEST, 1), (operator,)), ((ENDING, 1), (ending,))),
+        (PropertyConstruction(attribute, 3, ((VALUE_REQUEST, 1), (ATTRIBUTE, *attribute), (ENDING, 1)), (1,)),))
+    grammar = PropertyRepairGrammar((1,) * 32, ((_codes("是"), _codes("。")),))
+    graph = TrainedPropertyQuestionGraph((), repair=grammar, constructions=constructions)
+    backend = SQLiteBackend(":memory:")
+    try:
+        runtime = KdConvStructureRuntime(make_train_context(backend), course_rows=(
+            KdConvStructure(3, first, attribute, _codes("取值甲"), 1),
+            KdConvStructure(1, second, attribute, _codes("取值乙"), 1),
+        ))
+        projector = TrainedInputStructureProjector(())
+        database = tmp_path / "scoped-property-repair.sqlite3"
+        surface = "请补充对象。"
+        act, filler = response_act_identity((1,)), concept_identity((1,))
+        slot = ResponseSlot(role_identity((1,)), filler, surface, True, 1,
+                            allowed_node_kinds=(filler.object_kind,))
+        for session, subject in enumerate((first, second), 1):
+            with TrainedDialogueMemoryGraph(database, session_id=session, input_projector=projector) as memory:
+                memory.user_property_hypothesis = partial(missing_subject_hypothesis, graph, runtime)
+                user = memory.append("知道属性吗？", speaker_kind=1)
+                observation = memory.intake.result_for_source(user.source).observation_ref
+                prop, dependencies = pending_property(memory, observation, grammar)
+                assert prop == attribute
+                refs = tuple(MemoryObjectRef.from_stable_key(key) for key in sorted(evidence_keys(dependencies)))
+                state = QueryState(question, roots=(
+                    QueryRoot(1, (1,), ROOT_EMPTY, 1),
+                    *(QueryRoot(2, ref.stable_key(), ROOT_EXPANDED, 1) for ref in refs),
+                    QueryRoot(3, (3,), ROOT_EMPTY, 1),
+                ))
+                plan = ResponsePlan(act, (), (slot,), (ResponseRealization(surface, act, 1, 1),),
+                                    (), memory_refs=refs)
+                record_generic_response_delivery(memory, state, GenericResponseGeneration(
+                    plan, observation, (1,), _codes(surface)))
+            with TrainedDialogueMemoryGraph(database, session_id=session, input_projector=projector) as memory:
+                values = (*_codes("是"), *subject, *_codes("。"))
+                appended = memory.append("".join(map(chr, values)), speaker_kind=1)
+                current = memory.intake.result_for_source(appended.source).observation_ref
+                request, recovered = repaired_property(graph, runtime, memory, current, projector.project(values))
+                assert (request.attribute, request.topic_domain, request.subject) == (attribute, 3, subject)
+                assert evidence_keys(recovered) == {ref.stable_key() for ref in refs}
+                assert (select_property_fact(runtime, request) is not None) == (subject == first)
+    finally:
+        backend.close()
+
+
 def test_bare_topic_is_scoped_and_requires_its_trained_identity(tmp_path) -> None:
     """无括号开场有独立的可回读来源，转述和切题后不能取用。"""
     name = _codes("同一主题")
@@ -370,6 +434,39 @@ def test_trained_property_construction_keeps_roles_scope_and_exact_precedence() 
     exact = ((prop, ((SUBJECT,), (ATTRIBUTE, *_codes("票价")), (LITERAL, *_codes("要多少元啊？")))),)
     trusted = replace(ambiguous, frames=exact)
     assert trusted.match(units, (name,)).construction_key == ()
+
+
+def test_indirect_property_request_keeps_value_scope_and_order() -> None:
+    """间接请求的图成员需要完整的属性、算子与句末作用域。"""
+    prop, name = map(_codes, ("地址", "公园甲"))
+    layout = ((VALUE_REQUEST, 1), (SUBJECT,), (LITERAL, ord("的")), (PROPERTY_WORD, 1), (ENDING, 1))
+    key = pack_record(CONSTRUCTION_GRAPH, (CONSTRUCTION,), (3,), prop, *layout)
+    members = tuple(sorted((key, *(
+        pack_record(CONSTRUCTION_GRAPH, (WORD,), (role, 1), _codes(surface))
+        for role, surface in ((VALUE_REQUEST, "你知道"), (VALUE_REQUEST, "能告知"),
+                              (ENDING, "吗？"), (PROPERTY_WORD, "地址"))))))
+    parent, source = (11,), (11, 12)
+    connection = sqlite3.connect(":memory:")
+    try:
+        connection.executescript(
+            "CREATE TABLE property_construction_owner(provenance BLOB, identity BLOB);"
+            "CREATE TABLE property_construction(key BLOB PRIMARY KEY);")
+        connection.execute("INSERT INTO property_construction_owner VALUES(?,?)", (
+            encode_integer_tuple(source), encode_integer_tuple(context_graph_digest(CONSTRUCTION_GRAPH, source, members))))
+        connection.executemany("INSERT INTO property_construction VALUES(?)",
+                               ((encode_integer_tuple(row),) for row in members))
+        constructions = read_property_constructions(connection, parent)
+    finally:
+        connection.close()
+    graph = TrainedPropertyQuestionGraph((), constructions=constructions)
+    for verb in ("你知道", "能告知"):
+        units = _codes(f"{verb}公园甲的地址吗？")
+        request = graph.match(units, (name,))
+        assert (request.subject, request.attribute, request.topic_domain) == (name, prop, 3)
+        assert request.layout[-2] == (ATTRIBUTE, len(verb) + len(name) + 1, len(units) - 2)
+    for invalid in ("公园甲的地址你知道吗？", "你知道公园甲吗？", "你知道公园甲的地址是乙路吗？",
+                    "你知道公园甲的地址远吗？", "他说你知道公园甲的地址吗？"):
+        assert graph.match(_codes(invalid), (name,)) is None
 
 
 def test_domain_reference_requires_compatible_ordered_topic_after_reopen(tmp_path) -> None:

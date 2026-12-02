@@ -10,7 +10,8 @@ CONSTRUCTION_GRAPH, CONSTRUCTION_USE = 93293, 93294
 WORD, CONSTRUCTION = 1, 2
 LITERAL, SUBJECT, ATTRIBUTE = 1, 2, 3
 INTERROGATIVE, ENDING, INTERROGATIVE_ATTRIBUTE, PROPERTY_WORD, OPENING = 4, 5, 6, 7, 8
-WORD_ROLES = (INTERROGATIVE, ENDING, PROPERTY_WORD, OPENING)
+VALUE_REQUEST = 9
+WORD_ROLES = (INTERROGATIVE, ENDING, PROPERTY_WORD, OPENING, VALUE_REQUEST)
 
 
 def _contains(values, word):
@@ -102,7 +103,7 @@ def read_property_constructions(db, parent):
                 or OPENING in roles[1:]
                 or roles.count(SUBJECT) > 1
                 or sum(roles.count(role) for role in (ATTRIBUTE, INTERROGATIVE_ATTRIBUTE, PROPERTY_WORD)) != 1
-                or roles.count(INTERROGATIVE) + roles.count(INTERROGATIVE_ATTRIBUTE) != 1):
+                or sum(roles.count(role) for role in (INTERROGATIVE, INTERROGATIVE_ATTRIBUTE, VALUE_REQUEST)) != 1):
             raise ValueError("属性构造角色或局部次序未闭合")
         for role, *units in rule.parts:
             if role in (LITERAL, ATTRIBUTE) and _valid_units(units):

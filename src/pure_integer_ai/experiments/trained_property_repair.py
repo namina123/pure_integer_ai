@@ -77,17 +77,24 @@ def missing_subject_hypothesis(graph, runtime, structure, source):
     if has_property_subject_mention(graph, runtime, values):
         return None
     request = graph.match(values, ())
-    if request is None or request.subject or request.topic_domain:
+    if request is None or request.subject:
         return None
+    domain = ((request.topic_domain,),) if request.topic_domain else ()
     signal = pack_record(MISSING_SUBJECT, graph.repair.identity, source.stable_key(), request.attribute,
-                         pack_record(REPAIR_FRAME, *request.layout), (len(values),))
+                         pack_record(REPAIR_FRAME, *request.layout), (len(values),), *domain)
     candidate = pack_record(MEMORY_CANDIDATE_VERSION, (MEMORY_CATEGORY_PROPERTY_SUBJECT,), signal)
     return HypothesisIntakeDraft(signal, (MISSING_SUBJECT,), candidate, signal, EVIDENCE_UNKNOWN,
                                  reason_key=(MISSING_SUBJECT,), detail=signal)
 
 
 def pending_property(memory, observation, grammar, *, active=None):
-    """从一个已声明用户话轮恢复唯一属性、覆盖跨度以及精确 O/H/E。"""
+    """从一个已声明用户话轮恢复唯一属性和精确 O/H/E。"""
+    result = _pending_property(memory, observation, grammar, active=active)
+    return result[:2] if result is not None else None
+
+
+def _pending_property(memory, observation, grammar, *, active=None):
+    """恢复待补属性、可选域及其完整原输入证据。"""
     from pure_integer_ai.experiments.trained_dialogue_memory_graph import MemoryActiveStructures
     from pure_integer_ai.experiments.trained_property_question_graph import covers_subjectless_request
 
@@ -102,7 +109,9 @@ def pending_property(memory, observation, grammar, *, active=None):
     hypothesis, = matches
     observed, = rows
     category, signal = unpack_record(hypothesis.candidate_key, MEMORY_CANDIDATE_VERSION)
-    identity, source, attribute, layout_key, (width,) = unpack_record(signal, MISSING_SUBJECT)
+    identity, source, attribute, layout_key, (width,), *scope = unpack_record(signal, MISSING_SUBJECT)
+    if scope and (len(scope) != 1 or len(scope[0]) != 1 or scope[0][0] < 1):
+        return None
     layout = unpack_record(layout_key, REPAIR_FRAME)
     witnesses = tuple(item for item in active.evidence if item.hypothesis_key == hypothesis.hypothesis_key)
     if (category != (MEMORY_CATEGORY_PROPERTY_SUBJECT,) or identity != grammar.identity or not attribute
@@ -110,8 +119,9 @@ def pending_property(memory, observation, grammar, *, active=None):
             or len(witnesses) != 1 or witnesses[0].detail != signal or witnesses[0].stance != EVIDENCE_UNKNOWN
             or witnesses[0].source_ref != observed.source_ref or not covers_subjectless_request(layout, width)):
         return None
-    return attribute, MemoryActiveStructures(
+    dependencies = MemoryActiveStructures(
         (replace(observed, hypothesis_keys=(hypothesis.hypothesis_key,)),), matches, witnesses)
+    return attribute, dependencies, scope[0][0] if scope else 0
 
 
 def evidence_keys(dependencies):
@@ -134,6 +144,12 @@ def adopt_property_clarification(plan, state, dependencies):
 
 
 def recover_delivered_property(memory, current, grammar):
+    """恢复一次已实际交付的主体澄清及其属性证据。"""
+    restored = _recover_delivered_property(memory, current, grammar)
+    return restored[:2] if restored is not None else None
+
+
+def _recover_delivered_property(memory, current, grammar):
     """紧邻澄清必须有同一问题的真实交付及实际采用的 O/H/E。"""
     from pure_integer_ai.experiments.trained_response_delivery import DELIVERY_PROOF_IDENTITY, read_delivery_proof
 
@@ -144,7 +160,7 @@ def recover_delivered_property(memory, current, grammar):
     if len(preceding) != 1 or observation_reference_source(preceding[0]).document_id != sequence - 2:
         return None
     original, = preceding
-    recovered = pending_property(memory, original, grammar)
+    recovered = _pending_property(memory, original, grammar)
     if recovered is None:
         return None
     outputs = tuple(ref for ref in memory._preceding_response_refs()
@@ -187,7 +203,7 @@ def repaired_property(graph, runtime, memory, current, structure):
     target = proposals.get(name, ())
     if (aliases is not None and aliases.conflicted(name)) or (name in names and target):
         return None
-    restored = recover_delivered_property(memory, current, graph.repair)
+    restored = _recover_delivered_property(memory, current, graph.repair)
     if restored is None:
         return None
     if not target:
@@ -195,7 +211,7 @@ def repaired_property(graph, runtime, memory, current, structure):
                     if tuple(map(ord, subject_binding(fact).surface)) == name}
         if len(entities) != 1:
             return None
-    attribute, dependencies = restored
+    attribute, dependencies, domain = restored
     layout = tuple(row for row in ((LITERAL, 0, start), (SUBJECT, start, end), (LITERAL, end, len(values)))
                    if row[1] < row[2])
-    return PropertyQuestion(name, attribute, layout, target, aliases.identity if target else ()), dependencies
+    return PropertyQuestion(name, attribute, layout, target, aliases.identity if target else (), domain), dependencies
