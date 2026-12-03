@@ -10,8 +10,8 @@ CONSTRUCTION_GRAPH, CONSTRUCTION_USE = 93293, 93294
 WORD, CONSTRUCTION = 1, 2
 LITERAL, SUBJECT, ATTRIBUTE = 1, 2, 3
 INTERROGATIVE, ENDING, INTERROGATIVE_ATTRIBUTE, PROPERTY_WORD, OPENING = 4, 5, 6, 7, 8
-VALUE_REQUEST, TYPED_HEAD = 9, 10
-WORD_ROLES = (INTERROGATIVE, ENDING, PROPERTY_WORD, OPENING, VALUE_REQUEST, TYPED_HEAD)
+VALUE_REQUEST, TYPED_HEAD, CONNECTOR = 9, 10, 11
+WORD_ROLES = (INTERROGATIVE, ENDING, PROPERTY_WORD, OPENING, VALUE_REQUEST, TYPED_HEAD, CONNECTOR)
 
 
 def _contains(values, word):
@@ -60,26 +60,29 @@ class TrainedPropertyConstructions:
     words: tuple[tuple[tuple[int, int], tuple[tuple[int, ...], ...]], ...]
     rules: tuple[PropertyConstruction, ...]
 
-    def matches(self, values, subjects, blocked):
+    def matches(self, values, subjects, blocked, *, typed=None):
         """收集闭合构造及来源身份，当前实体候选由同一图入口提供。"""
         if not 2 <= len(values) <= 256 or any(_contains(values, word) for word in blocked):
             return
         words = dict(self.words)
         mentions = {surface for surface, _, _ in subjects if _contains(values, surface)}
         for rule in self.rules:
+            reference_type = next((part[1] for part in rule.parts if part[0] == TYPED_HEAD), 0)
+            if typed is not None and typed != bool(reference_type):
+                continue
             choices = subjects if (SUBJECT,) in rule.parts else ((((), (), ()),) if not mentions else ())
             for subject, target, alias in choices:
                 if subject and any(not _contains(subject, other) for other in mentions):
                     continue
                 for layout in rule.spans(values, subject, words):
                     source = pack_record(CONSTRUCTION_USE, self.identity, rule.key)
-                    reference_type = next((part[1] for part in rule.parts if part[0] == TYPED_HEAD), 0)
                     yield subject, rule.attribute, layout, target, alias, rule.domain, source, reference_type
 
 
-def read_property_constructions(db, parent, *, typed=False):
+def read_property_constructions(db, parent, *, typed=False, composed=False):
     """从图的物理成员重建词形和构造并核对角色闭合。"""
-    table = "typed_property_construction" if typed else "property_construction"
+    table = "property_role_composition" if composed else (
+        "typed_property_construction" if typed else "property_construction")
     key, members = _read_members(db, table, CONSTRUCTION_GRAPH, parent)
     if not key:
         return None
@@ -89,7 +92,8 @@ def read_property_constructions(db, parent, *, typed=False):
             role, family = header
             units, = parts
             if (role not in WORD_ROLES or family < 1 or not 1 <= len(units) <= 32 or not _valid_units(units)
-                    or (role == TYPED_HEAD and (not typed or len(units) > 20))):
+                    or (role == TYPED_HEAD and (not (typed or composed) or len(units) > 20))
+                    or (role == CONNECTOR and (not composed or len(units) > 12))):
                 raise ValueError("属性构造词形成员非法")
             words.setdefault((role, family), set()).add(units)
         elif tag == (CONSTRUCTION,):
@@ -101,10 +105,11 @@ def read_property_constructions(db, parent, *, typed=False):
             raise ValueError("属性构造图成员类型不明")
     for rule in rules:
         roles = tuple(part[0] for part in rule.parts if part)
+        heads = roles.count(TYPED_HEAD)
         if (not _valid_units(rule.attribute) or rule.domain < 0 or not 2 <= len(roles) <= 12
                 or len(roles) != len(rule.parts) or roles[-1] != ENDING or roles.count(ENDING) != 1
-                or OPENING in roles[1:] or roles.count(TYPED_HEAD) != int(typed)
-                or (typed and (rule.domain < 1 or SUBJECT in roles))
+                or OPENING in roles[1:] or heads > 1 or (not composed and heads != int(typed))
+                or (heads and (rule.domain < 1 or SUBJECT in roles)) or (composed and rule.domain < 1)
                 or roles.count(SUBJECT) > 1
                 or sum(roles.count(role) for role in (ATTRIBUTE, INTERROGATIVE_ATTRIBUTE, PROPERTY_WORD)) != 1
                 or sum(roles.count(role) for role in (INTERROGATIVE, INTERROGATIVE_ATTRIBUTE, VALUE_REQUEST)) != 1):

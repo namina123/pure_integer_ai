@@ -41,7 +41,8 @@ from pure_integer_ai.experiments.trained_property_context import (
     TrainedPropertyTopicContinuations, TrainedTopicReferences, context_graph_digest,
 )
 from pure_integer_ai.experiments.trained_property_construction import (
-    CONSTRUCTION, CONSTRUCTION_GRAPH, ENDING, INTERROGATIVE, PROPERTY_WORD, TYPED_HEAD, VALUE_REQUEST, WORD,
+    CONNECTOR, CONSTRUCTION, CONSTRUCTION_GRAPH, ENDING, INTERROGATIVE, PROPERTY_WORD, TYPED_HEAD,
+    VALUE_REQUEST, WORD,
     PropertyConstruction, TrainedPropertyConstructions, read_property_constructions,
 )
 from pure_integer_ai.experiments.trained_property_question_graph import (
@@ -511,6 +512,38 @@ def test_trained_property_construction_keeps_roles_scope_and_exact_precedence() 
     exact = ((prop, ((SUBJECT,), (ATTRIBUTE, *_codes("票价")), (LITERAL, *_codes("要多少元啊？")))),)
     trusted = replace(ambiguous, frames=exact)
     assert trusted.match(units, (name,)).construction_key == ()
+
+
+def test_composed_property_roles_reuse_words_only_at_ordered_positions() -> None:
+    """归纳的词形可重组，前段、指称、属性和结尾仍需完整按序。"""
+    prop = _codes("类别")
+    parent = (3,) * 32
+    parts = ((TYPED_HEAD, 1), (CONNECTOR, 12), (INTERROGATIVE, 13), (PROPERTY_WORD, 14), (ENDING, 1))
+    rule = pack_record(CONSTRUCTION_GRAPH, (CONSTRUCTION,), (2,), prop, *parts)
+    members = tuple(sorted((rule, *(pack_record(CONSTRUCTION_GRAPH, (WORD,), (role, family), _codes(word))
+                                   for (role, family), words in zip(parts, (
+                                       ("这件作品", "该作品"), ("是", "属于"), ("哪种", "什么"),
+                                       ("类别",), ("？", "呢？"),
+                                   ), strict=True) for word in words))))
+    source = (*parent, 1)
+    identity = context_graph_digest(CONSTRUCTION_GRAPH, source, members)
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript(
+            "CREATE TABLE property_role_composition_owner(provenance BLOB,identity BLOB);"
+            "CREATE TABLE property_role_composition(key BLOB PRIMARY KEY);")
+        db.execute("INSERT INTO property_role_composition_owner VALUES(?,?)",
+                   (encode_integer_tuple(source), encode_integer_tuple(identity)))
+        db.executemany("INSERT INTO property_role_composition VALUES(?)",
+                       ((encode_integer_tuple(key),) for key in members))
+        compositions = read_property_constructions(db, parent, composed=True)
+    graph = TrainedPropertyQuestionGraph((), role_compositions=compositions)
+    for raw, head in (("这件作品是什么类别？", "这件作品"), ("该作品属于哪种类别呢？", "该作品")):
+        request = graph.match(_codes(raw), ())
+        assert request is not None and (request.topic_domain, request.reference_type, request.attribute) == (2, 1, prop)
+        assert request.layout[0] == (TYPED_HEAD, 0, len(head))
+        assert request.layout[-1][2] == len(raw)
+    for raw in ("属于该作品哪种类别？", "该作品接近什么类别？", "该作品属于哪种类别？接着聊。"):
+        assert graph.match(_codes(raw), ()) is None
 
 
 def test_indirect_property_request_keeps_value_scope_and_order() -> None:
