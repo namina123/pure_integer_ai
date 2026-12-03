@@ -75,6 +75,7 @@ from pure_integer_ai.experiments.trained_property_topic import (
 from pure_integer_ai.experiments.trained_response_delivery import (
     GenericResponseGeneration, record_generic_response_delivery,
 )
+from pure_integer_ai.experiments.trained_topic_followups import TrainedTopicFollowups
 from pure_integer_ai.storage.integer_codec import encode_integer_tuple
 from pure_integer_ai.storage.backend import SQLiteBackend
 
@@ -575,6 +576,64 @@ def test_property_question_continuation_preserves_topic_after_cold_reopen(tmp_pa
                 request = memory.append("地址是什么？", speaker_kind=1)
                 ref = memory.intake.result_for_source(request.source).observation_ref
                 assert recover_topic(memory, ref, grammar) is None
+    finally:
+        backend.close()
+
+
+def test_ordered_followup_keeps_topic_without_answering_the_intermediate_question(tmp_path) -> None:
+    location, work, address, ticket = map(_codes, ("甲项地点", "乙项作品", "地址", "票价"))
+    member = ((3,), ticket, (), ticket, _codes("如何？"))
+    followups = TrainedTopicFollowups((2,) * 32, (member,))
+    grammar = TrainedTopicGrammar(
+        (1,) * 32, ((_codes("《"), _codes("》")),), (_codes("谈谈"),), (_codes("好吗？"),),
+        (_codes("这"),), (_codes("什么"),), (_codes("？"),), (_codes("「"),),
+        clause_boundaries=(_codes("，"),), neutral_clauses=(_codes("嗯"), _codes("好")),
+        followups=followups,
+    )
+    graph = TrainedPropertyQuestionGraph(((ticket, ((ATTRIBUTE,), (LITERAL, *_codes("如何？")))),), grammar)
+    opening, middle = "谈谈《甲项地点》好吗？", "嗯，好，票价如何？"
+    backend = SQLiteBackend(":memory:")
+    try:
+        context = make_train_context(backend)
+        KdConvStructureRuntime(context, course_rows=(
+            KdConvStructure(3, location, address, _codes("值甲"), 1),
+            KdConvStructure(1, work, address, _codes("值乙"), 1),
+        ))
+        runtime = KdConvStructureRuntime(context, materialize=False)
+        bridge = partial(topic_hypothesis, grammar, runtime, property_graph=graph)
+        projector = TrainedInputStructureProjector(())
+        database = tmp_path / "ordered-followup.sqlite3"
+        assert graph.match(_codes(middle), ()) is None
+        assert len(followups.readings(_codes(middle), grammar)) == 1
+        with TrainedDialogueMemoryGraph(database, input_projector=projector) as memory:
+            memory.user_topic_hypothesis = bridge
+            memory.append(opening, speaker_kind=1)
+            memory.append(middle, speaker_kind=1)
+        with TrainedDialogueMemoryGraph(database, input_projector=projector) as memory:
+            memory.user_topic_hypothesis = bridge
+            request = memory.append("地址是什么？", speaker_kind=1)
+            current = memory.intake.result_for_source(request.source).observation_ref
+            subject, uses = recover_topic(memory, current, grammar)
+            assert [row.turn_seq for row in uses.observations] == [1, 2]
+            assert len(uses.hypotheses) == len(uses.evidence) == 2
+            assert select_property_fact(runtime, graph.match(_codes("票价如何？"), ()), subject) is None
+            assert recover_topic(memory, current, replace(grammar, followups=None)) is None
+
+            competing = replace(grammar, followups=replace(followups, members=(member, ((1,), *member[1:]))))
+            for active, introduction, intermediate in (
+                (competing, opening, middle),
+                (grammar, "谈谈《乙项作品》好吗？", middle),
+                (grammar, opening, "「嗯，好，票价如何？」"),
+                (grammar, opening, "票价如何？嗯，好。"),
+                (grammar, opening, "嗯，好，甲项地点和乙项作品的票价如何？"),
+                (grammar, opening, "嗯，好，票价如何？我们换个话题。"),
+            ):
+                memory.user_topic_hypothesis = partial(topic_hypothesis, active, runtime, property_graph=graph)
+                memory.append(introduction, speaker_kind=1)
+                memory.append(intermediate, speaker_kind=1)
+                request = memory.append("地址是什么？", speaker_kind=1)
+                current = memory.intake.result_for_source(request.source).observation_ref
+                assert recover_topic(memory, current, active) is None
     finally:
         backend.close()
 

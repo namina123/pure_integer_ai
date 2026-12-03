@@ -19,6 +19,7 @@ from pure_integer_ai.experiments.trained_property_context import (
     TOPIC_PROPERTY, TOPIC_REFERENCE, TrainedPropertyTopicContinuations, TrainedTopicReferences,
     read_topic_references, topic_in_domain,
 )
+from pure_integer_ai.experiments.trained_topic_followups import TOPIC_FOLLOWUP, TrainedTopicFollowups
 from pure_integer_ai.storage.integer_codec import decode_integer_tuple, encode_integer_tuple
 
 
@@ -54,6 +55,7 @@ class TrainedTopicGrammar:
     bare_pairs: tuple[tuple[tuple[int, ...], tuple[int, ...]], ...] = ()
     references: TrainedTopicReferences | None = None
     property_continuations: TrainedPropertyTopicContinuations | None = None
+    followups: TrainedTopicFollowups | None = None
 
     def bracketed_aliases(self, values):
         """只把完整标题括号里的别名作为主题引入候选。"""
@@ -220,10 +222,29 @@ def topic_hypothesis(grammar, runtime, structure, source, *, property_graph=None
         reference = grammar.references.match(values)
     subject = ()
     forms = ()
+    extra = ()
+    if (reference is None and grammar.followups is not None
+            and (recognized is None or recognized[0] == CONTINUE)
+            and not names and not grammar._alias_mentions(values)):
+        from pure_integer_ai.experiments.trained_property_repair import repair_scope
+
+        if repair_scope(structure):
+            extra = grammar.followups.readings(values, grammar)
+            if len(extra) > 1:
+                return None
     if reference is not None:
         domain, head, tail = reference
         kind, span = CONTINUE, (0, len(head))
         forms = (pack_record(TOPIC_REFERENCE, grammar.references.identity, (domain,), head, tail),)
+    elif extra:
+        if property_graph is not None:
+            request = property_graph.match(values, ())
+            _, _, member, *_ = unpack_record(extra[0], TOPIC_FOLLOWUP)
+            (domain,), attribute, *_ = unpack_record(member, TOPIC_FOLLOWUP)
+            if request is not None and (request.subject or request.attribute != attribute
+                                        or request.topic_domain not in (0, domain)):
+                return None
+        kind, span, forms = CONTINUE, (0, len(values)), extra
     elif recognized is not None:
         kind, name, span = recognized
     else:
@@ -269,6 +290,8 @@ def topic_hypothesis(grammar, runtime, structure, source, *, property_graph=None
 
 def _continuation_domains(grammar, form, span):
     """按主题证据的类型恢复当前图授权的域集合。"""
+    if form and form[0] == TOPIC_FOLLOWUP and grammar.followups is not None:
+        return grammar.followups.domains(form, span, grammar)
     if form and form[0] == TOPIC_REFERENCE and grammar.references is not None:
         model, (domain,), head, tail = unpack_record(form, TOPIC_REFERENCE)
         if (model == grammar.references.identity and span == (0, len(head))

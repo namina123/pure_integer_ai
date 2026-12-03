@@ -26,6 +26,7 @@ from pure_integer_ai.experiments.trained_property_context import (
 from pure_integer_ai.experiments.trained_property_repair import PropertyRepairGrammar, read_property_repair
 from pure_integer_ai.experiments.trained_property_statement import TrainedPropertyStatements, read_property_statements
 from pure_integer_ai.experiments.trained_property_topic import INTRODUCE, TrainedTopicGrammar, read_topic_grammar
+from pure_integer_ai.experiments.trained_topic_followups import read_topic_followups
 from pure_integer_ai.storage.integer_codec import decode_integer_tuple, encode_integer_tuple
 
 
@@ -228,6 +229,9 @@ def read_property_question_graph(path):
         continuations = read_property_topic_continuations(db, tuple(repair_parent))
         statement_parent = (*repair_parent, *topic_grammar.identity) if topic_grammar is not None else ()
         statements = read_property_statements(db, statement_parent)
+        followups = read_topic_followups(db, statement_parent, topic_grammar)
+        if followups is not None:
+            topic_grammar = replace(topic_grammar, followups=followups)
         if continuations is not None:
             if topic_grammar is None:
                 raise ValueError("属性追问语境缺少父主题图")
