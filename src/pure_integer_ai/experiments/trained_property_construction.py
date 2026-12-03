@@ -10,8 +10,8 @@ CONSTRUCTION_GRAPH, CONSTRUCTION_USE = 93293, 93294
 WORD, CONSTRUCTION = 1, 2
 LITERAL, SUBJECT, ATTRIBUTE = 1, 2, 3
 INTERROGATIVE, ENDING, INTERROGATIVE_ATTRIBUTE, PROPERTY_WORD, OPENING = 4, 5, 6, 7, 8
-VALUE_REQUEST = 9
-WORD_ROLES = (INTERROGATIVE, ENDING, PROPERTY_WORD, OPENING, VALUE_REQUEST)
+VALUE_REQUEST, TYPED_HEAD = 9, 10
+WORD_ROLES = (INTERROGATIVE, ENDING, PROPERTY_WORD, OPENING, VALUE_REQUEST, TYPED_HEAD)
 
 
 def _contains(values, word):
@@ -43,7 +43,7 @@ class PropertyConstruction:
             if role in (INTERROGATIVE_ATTRIBUTE, PROPERTY_WORD):
                 span_role = ATTRIBUTE
             else:
-                span_role = LITERAL if role in WORD_ROLES else role
+                span_role = LITERAL if role in WORD_ROLES and role != TYPED_HEAD else role
             states = tuple((start + len(units), (*prior, (span_role, start, start + len(units))))
                            for start, prior in states for units in choices
                            if values[start:start + len(units)] == units)
@@ -73,12 +73,14 @@ class TrainedPropertyConstructions:
                     continue
                 for layout in rule.spans(values, subject, words):
                     source = pack_record(CONSTRUCTION_USE, self.identity, rule.key)
-                    yield subject, rule.attribute, layout, target, alias, rule.domain, source
+                    reference_type = next((part[1] for part in rule.parts if part[0] == TYPED_HEAD), 0)
+                    yield subject, rule.attribute, layout, target, alias, rule.domain, source, reference_type
 
 
-def read_property_constructions(db, parent):
+def read_property_constructions(db, parent, *, typed=False):
     """从图的物理成员重建词形和构造并核对角色闭合。"""
-    key, members = _read_members(db, "property_construction", CONSTRUCTION_GRAPH, parent)
+    table = "typed_property_construction" if typed else "property_construction"
+    key, members = _read_members(db, table, CONSTRUCTION_GRAPH, parent)
     if not key:
         return None
     words, rules = {}, []
@@ -86,7 +88,8 @@ def read_property_constructions(db, parent):
         if tag == (WORD,):
             role, family = header
             units, = parts
-            if role not in WORD_ROLES or family < 1 or not 1 <= len(units) <= 32 or not _valid_units(units):
+            if (role not in WORD_ROLES or family < 1 or not 1 <= len(units) <= 32 or not _valid_units(units)
+                    or (role == TYPED_HEAD and (not typed or len(units) > 20))):
                 raise ValueError("属性构造词形成员非法")
             words.setdefault((role, family), set()).add(units)
         elif tag == (CONSTRUCTION,):
@@ -100,7 +103,8 @@ def read_property_constructions(db, parent):
         roles = tuple(part[0] for part in rule.parts if part)
         if (not _valid_units(rule.attribute) or rule.domain < 0 or not 2 <= len(roles) <= 12
                 or len(roles) != len(rule.parts) or roles[-1] != ENDING or roles.count(ENDING) != 1
-                or OPENING in roles[1:]
+                or OPENING in roles[1:] or roles.count(TYPED_HEAD) != int(typed)
+                or (typed and (rule.domain < 1 or SUBJECT in roles))
                 or roles.count(SUBJECT) > 1
                 or sum(roles.count(role) for role in (ATTRIBUTE, INTERROGATIVE_ATTRIBUTE, PROPERTY_WORD)) != 1
                 or sum(roles.count(role) for role in (INTERROGATIVE, INTERROGATIVE_ATTRIBUTE, VALUE_REQUEST)) != 1):

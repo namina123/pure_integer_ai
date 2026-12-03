@@ -20,6 +20,7 @@ from pure_integer_ai.experiments.trained_property_context import (
     read_topic_references, topic_in_domain,
 )
 from pure_integer_ai.experiments.trained_topic_followups import TOPIC_FOLLOWUP, TrainedTopicFollowups
+from pure_integer_ai.experiments.trained_property_types import TYPED_TOPIC, typed_topic_signal
 from pure_integer_ai.experiments.trained_topic_actions import (
     TOPIC_ACTION, bound_statement_fact, read_topic_action, topic_action_readings,
 )
@@ -224,23 +225,33 @@ def topic_hypothesis(grammar, runtime, structure, source, *, property_graph=None
     if (grammar.references is not None and not names and not aliases and not grammar.has_title_brackets(values)
             and not any(_contains(values, word) for word in grammar.blocked)):
         reference = grammar.references.match(values)
+    typed = None
+    if (property_graph is not None and property_graph.typed_constructions is not None
+            and not names and not grammar._alias_mentions(values) and repair_scope(structure)
+            and (recognized is None or recognized[0] == CONTINUE)):
+        request = property_graph.match(values, ())
+        if request is not None and request.reference_type:
+            typed = request
     subject = ()
     forms = ()
     extra = ()
-    if (reference is None and grammar.followups is not None
+    if (typed is None and reference is None and grammar.followups is not None
             and (recognized is None or recognized[0] == CONTINUE)
             and not names and not grammar._alias_mentions(values) and repair_scope(structure)):
         extra = grammar.followups.readings(values, grammar)
         if len(extra) > 1:
             return None
     actions = ()
-    if (reference is None and not extra and property_graph is not None
+    if (typed is None and reference is None and not extra and property_graph is not None
             and property_graph.topic_actions is not None
             and (recognized is None or recognized[0] == CONTINUE) and repair_scope(structure)):
         actions = topic_action_readings(property_graph, runtime, values)
         if len(actions) > 1:
             return None
-    if reference is not None:
+    if typed is not None:
+        kind, span = CONTINUE, (0, len(values))
+        forms = (typed_topic_signal(property_graph, typed),)
+    elif reference is not None:
         domain, head, tail = reference
         kind, span = CONTINUE, (0, len(head))
         forms = (pack_record(TOPIC_REFERENCE, grammar.references.identity, (domain,), head, tail),)
@@ -331,6 +342,7 @@ def recover_topic(memory, current, grammar, *, property_graph=None, runtime=None
     evidence = {row.evidence_key: row for row in active.evidence if row.hypothesis_key in hypotheses}
     observations, admitted, supports = [], [], []
     premises = []
+    typed_requests = []
     domains = None
     for observed in sorted(active.observations, key=lambda row: row.turn_seq, reverse=True):
         candidates = tuple(hypotheses[key] for key in observed.hypothesis_keys if key in hypotheses)
@@ -352,18 +364,29 @@ def recover_topic(memory, current, grammar, *, property_graph=None, runtime=None
             if len(forms) != 1:
                 return None
             form = forms[0]
-            if form and form[0] == TOPIC_ACTION:
-                if property_graph is None or property_graph.topic_actions is None or runtime is None:
+            if form and form[0] in (TOPIC_ACTION, TYPED_TOPIC):
+                if property_graph is None or runtime is None:
                     return None
                 record = memory.intake.source_intake.repository.read(observed.source_hash)
                 if record.source_key != source or len(record.raw_text) != span[1] or span[0] != 0:
                     return None
-                action = read_topic_action(property_graph, runtime, tuple(map(ord, record.raw_text)))
-                if action is None or action.signal(property_graph.topic_actions.identity) != form:
-                    return None
-                allowed = {action.member[0][1]}
-                if action.value:
-                    premises.append(action)
+                values = tuple(map(ord, record.raw_text))
+                if form[0] == TOPIC_ACTION:
+                    action = read_topic_action(property_graph, runtime, values)
+                    if action is None or action.signal(property_graph.topic_actions.identity) != form:
+                        return None
+                    allowed = {action.member[0][1]}
+                    if action.value:
+                        premises.append(action)
+                    if action.request is not None and action.request.reference_type:
+                        typed_requests.append(action.request)
+                else:
+                    request = property_graph.match(values, ())
+                    if (request is None or not request.reference_type or request.subject
+                            or typed_topic_signal(property_graph, request) != form):
+                        return None
+                    allowed = {request.topic_domain}
+                    typed_requests.append(request)
             else:
                 allowed = _continuation_domains(grammar, form, span)
             domains = allowed if domains is None else domains.intersection(allowed)
@@ -394,6 +417,10 @@ def recover_topic(memory, current, grammar, *, property_graph=None, runtime=None
         supports.extend(witnesses)
         if kind == INTRODUCE:
             if domains is not None and not any(topic_in_domain(subject, domain) for domain in domains):
+                return None
+            if any(not property_graph.subject_types.proof(
+                    subject, request.topic_domain, request.reference_type, request.attribute)
+                    for request in typed_requests):
                 return None
             if any(bound_statement_fact(runtime, subject, action.statement_member(), action.value) is None
                    for action in reversed(premises)):

@@ -3187,11 +3187,13 @@ class TrainedGraphQueryBridge:
     def _apply_trained_property_question(self, structure, request, *, topic=(), statement_proof=()):
         """以已定主体查询 Core，并在有简称竞争时保留具体授权跨度。"""
         from pure_integer_ai.experiments.trained_property_question_graph import (
-            property_input_view, select_property_fact, subject_binding,
+            property_input_view, resolve_property_fact, subject_binding,
         )
-        selected = select_property_fact(self.kdconv_runtime, request, topic)
-        if selected is None:
+        result = resolve_property_fact(self.kdconv_runtime, request, topic,
+                                       subject_types=self.property_question_graph.subject_types)
+        if result is None:
             return structure
+        selected, type_proof = result
         aliases = self.property_question_graph.aliases
         proof = ()
         if aliases is not None and request.subject:
@@ -3203,7 +3205,7 @@ class TrainedGraphQueryBridge:
         if selected.proposition.stable_key() not in self.kdconv_fact_index:
             self._register_kdconv_facts((selected,))
         view = property_input_view(structure, self.input_projector, selected, request,
-                                   subject_proof=proof, statement_proof=statement_proof)
+                                   subject_proof=proof, statement_proof=statement_proof, type_proof=type_proof)
         self._kdconv_query_propositions = {selected.proposition.stable_key()}
         if topic:
             self._restored_factual_topic_keys = (topic,)
@@ -3221,7 +3223,7 @@ class TrainedGraphQueryBridge:
         if recovered is None:
             if graph.repair is not None:
                 from pure_integer_ai.experiments.trained_property_repair import pending_property
-                pending = pending_property(self.memory, self._input_observation_ref, graph.repair)
+                pending = pending_property(self.memory, self._input_observation_ref, graph.repair, property_graph=graph)
                 if pending is not None and pending[0] == request.attribute:
                     self._missing_property_subject = pending[1]
             return structure

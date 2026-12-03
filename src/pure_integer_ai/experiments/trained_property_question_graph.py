@@ -18,7 +18,7 @@ from pure_integer_ai.cognition.understanding.query_open_roles import pack_record
 from pure_integer_ai.experiments.kdconv_structure_bridge import NAMESPACE, ROLE_SUBJECT
 from pure_integer_ai.experiments.trained_property_aliases import ALIAS_EDGE
 from pure_integer_ai.experiments.trained_property_construction import (
-    ATTRIBUTE, LITERAL, SUBJECT, TrainedPropertyConstructions, read_property_constructions,
+    ATTRIBUTE, LITERAL, SUBJECT, TYPED_HEAD, TrainedPropertyConstructions, read_property_constructions,
 )
 from pure_integer_ai.experiments.trained_property_context import (
     read_property_leads, read_property_topic_continuations, topic_in_domain,
@@ -26,6 +26,7 @@ from pure_integer_ai.experiments.trained_property_context import (
 from pure_integer_ai.experiments.trained_property_repair import PropertyRepairGrammar, read_property_repair
 from pure_integer_ai.experiments.trained_property_statement import TrainedPropertyStatements, read_property_statements
 from pure_integer_ai.experiments.trained_property_topic import INTRODUCE, TrainedTopicGrammar, read_topic_grammar
+from pure_integer_ai.experiments.trained_property_types import TrainedSubjectTypes, read_subject_types
 from pure_integer_ai.experiments.trained_topic_actions import TrainedTopicActions, read_topic_actions
 from pure_integer_ai.experiments.trained_topic_followups import read_topic_followups
 from pure_integer_ai.storage.integer_codec import decode_integer_tuple, encode_integer_tuple
@@ -52,6 +53,7 @@ class PropertyQuestion:
     alias_graph: tuple[int, ...] = ()
     topic_domain: int = 0
     construction_key: tuple[int, ...] = ()
+    reference_type: int = 0
 
 
 def _read_frame(key):
@@ -79,6 +81,8 @@ class TrainedPropertyQuestionGraph:
     constructions: TrainedPropertyConstructions | None = None
     statements: TrainedPropertyStatements | None = None
     topic_actions: TrainedTopicActions | None = None
+    subject_types: TrainedSubjectTypes | None = None
+    typed_constructions: TrainedPropertyConstructions | None = None
 
     @property
     def aliases(self):
@@ -88,14 +92,20 @@ class TrainedPropertyQuestionGraph:
     def match(self, values, subjects):
         """匹配完整有序跨度，区分可观察词形与实际属性身份。"""
         grammar = self.topic_grammar
-        matches = self._in_scope(values, subjects, learned=False)
         joins = grammar is not None and self.request_joins and len(values) <= 256
-        if joins:
-            matches.update(self._match_joined_request(values, subjects, grammar, learned=False))
-        if not matches and self.constructions is not None:
-            matches = self._in_scope(values, subjects, learned=True)
+        matches = set()
+        if self.typed_constructions is not None:
+            matches = self._in_scope(values, subjects, self.typed_constructions)
             if joins:
-                matches.update(self._match_joined_request(values, subjects, grammar, learned=True))
+                matches.update(self._match_joined_request(values, subjects, grammar, self.typed_constructions))
+        if not matches:
+            matches = self._in_scope(values, subjects)
+            if joins:
+                matches.update(self._match_joined_request(values, subjects, grammar))
+        if not matches and self.constructions is not None:
+            matches = self._in_scope(values, subjects, self.constructions)
+            if joins:
+                matches.update(self._match_joined_request(values, subjects, grammar, self.constructions))
         if self.aliases is not None and any(self.aliases.conflicted(item.subject) for item in matches):
             return None
         references = grammar.references if grammar is not None else None
@@ -111,8 +121,8 @@ class TrainedPropertyQuestionGraph:
         if len(matches) == 1:
             return next(iter(matches))
         scopes = {(match.subject, match.subject_key, match.alias_graph, match.attribute, match.topic_domain,
-                   tuple((kind, start, end if kind == SUBJECT else start)
-                         for kind, start, end in match.layout if kind in (SUBJECT, ATTRIBUTE)))
+                   match.reference_type, tuple((kind, start, start if kind == ATTRIBUTE else end)
+                         for kind, start, end in match.layout if kind in (SUBJECT, ATTRIBUTE, TYPED_HEAD)))
                   for match in matches}
         if len(scopes) == 1:
             # 规范属性和其扩展词形可共用起点。保留有序跨度最大的属性读法。
@@ -130,7 +140,7 @@ class TrainedPropertyQuestionGraph:
         return (tuple((surface, (), ()) for surface in sorted(surfaces))
                 + tuple((surface, target, aliases.identity) for surface, target in aliases.matching(values)))
 
-    def _in_scope(self, values, subjects, *, learned):
+    def _in_scope(self, values, subjects, constructions=None):
         """读取当前句及带已许可承接的单一局部问句。"""
         matches = set()
         blocked = self.topic_grammar.blocked if self.topic_grammar is not None else ()
@@ -139,8 +149,8 @@ class TrainedPropertyQuestionGraph:
             offsets.update(len(lead) for lead in self.request_leads if values[:len(lead)] == lead)
         for offset in sorted(offsets):
             body = values[offset:]
-            if learned:
-                local = (PropertyQuestion(*match) for match in self.constructions.matches(
+            if constructions is not None:
+                local = (PropertyQuestion(*match) for match in constructions.matches(
                     body, self._subject_choices(body, subjects), blocked))
             else:
                 local = self._match_frames(body, subjects)
@@ -179,7 +189,7 @@ class TrainedPropertyQuestionGraph:
                         matches.add(PropertyQuestion(subject, attribute, tuple(layout), target, graph))
         return matches
 
-    def _match_joined_request(self, values, subjects, grammar, *, learned):
+    def _match_joined_request(self, values, subjects, grammar, constructions=None):
         """从前段引入主体，以后段限定属性和指称域。"""
         matches = set()
         boundaries = {start + len(mark) for mark in self.request_joins
@@ -201,7 +211,7 @@ class TrainedPropertyQuestionGraph:
                 last[pos:pos + len(name)] == name for pos in range(len(last) - len(name) + 1)))
             references = grammar.references
             reference = references.match(last) if references is not None else None
-            local = (self._in_scope(last, rest_subjects, learned=True) if learned else
+            local = (self._in_scope(last, rest_subjects, constructions) if constructions is not None else
                      self._match_frames(last, rest_subjects))
             for request in local:
                 if request.subject:
@@ -211,8 +221,8 @@ class TrainedPropertyQuestionGraph:
                 identity = grammar.aliases.identity if alias else ()
                 domain = reference[0] if reference is not None else request.topic_domain
                 if request.topic_domain in (0, domain):
-                    matches.add(PropertyQuestion(subject, request.attribute, joined, alias, identity,
-                                                 domain, request.construction_key))
+                    matches.add(replace(request, subject=subject, layout=joined, subject_key=alias,
+                                        alias_graph=identity, topic_domain=domain))
         return matches
 
 
@@ -236,6 +246,10 @@ def read_property_question_graph(path):
             topic_grammar = replace(topic_grammar, followups=followups)
         action_parent = (*statement_parent, *statements.identity, *followups.identity) if statements and followups else ()
         actions = read_topic_actions(db, action_parent, topic_grammar)
+        type_parent = (*action_parent, *actions.identity) if actions is not None else ()
+        subject_types = read_subject_types(db, type_parent)
+        typed_constructions = read_property_constructions(
+            db, (*type_parent, *subject_types.identity) if subject_types is not None else (), typed=True)
         if continuations is not None:
             if topic_grammar is None:
                 raise ValueError("属性追问语境缺少父主题图")
@@ -244,7 +258,8 @@ def read_property_question_graph(path):
     if not identity or not keys or digest != graph_digest(identity, keys):
         raise ValueError("trained property question graph identity differs")
     return TrainedPropertyQuestionGraph(
-        tuple(_read_frame(key) for key in keys), topic_grammar, joins, repair, leads, constructions, statements, actions)
+        tuple(_read_frame(key) for key in keys), topic_grammar, joins, repair, leads, constructions, statements,
+        actions, subject_types, typed_constructions)
 
 
 def _read_property_joins(db, grammar):
@@ -297,14 +312,23 @@ def subject_binding(fact):
 def covers_subjectless_request(layout, width):
     """核对无主体问式从首字到末字的有序属性和连接跨度。"""
     return (bool(layout)
-            and all(len(row) == 3 and row[0] in (ATTRIBUTE, LITERAL) and row[1] < row[2] for row in layout)
+            and all(len(row) == 3 and row[0] in (ATTRIBUTE, LITERAL, TYPED_HEAD) and row[1] < row[2] for row in layout)
             and layout[0][1] == 0 and layout[-1][2] == width
             and all(left[2] == right[1] for left, right in zip(layout, layout[1:]))
-            and sum(row[0] == ATTRIBUTE for row in layout) == 1)
+            and sum(row[0] == ATTRIBUTE for row in layout) == 1
+            and sum(row[0] == TYPED_HEAD for row in layout) <= 1)
 
 
-def select_property_fact(runtime, request, topic=()):
-    """先确定唯一主体，再从 Core 选取唯一属性值。"""
+def select_property_fact(runtime, request, topic=(), *, subject_types=None):
+    """为属性查询保留旧的单命题接口，由同一裁决核对类型。"""
+    selected = resolve_property_fact(runtime, request, topic, subject_types=subject_types)
+    return selected[0] if selected is not None else None
+
+
+def resolve_property_fact(runtime, request, topic=(), *, subject_types=None):
+    """先确定唯一主体，核对类型约束，再选取唯一 Core 属性。"""
+    if topic and request.subject_key and topic != request.subject_key:
+        return None
     topic = topic or request.subject_key
     if topic:
         if request.topic_domain and not topic_in_domain(topic, request.topic_domain):
@@ -321,6 +345,13 @@ def select_property_fact(runtime, request, topic=()):
             return None
     else:
         return None
+    proof = ()
+    if request.reference_type:
+        if subject_types is None:
+            return None
+        proof = subject_types.proof(topic, request.topic_domain, request.reference_type, request.attribute)
+        if not proof:
+            return None
     matching = []
     for fact in available:
         if tuple(map(ord, fact.cue)) != request.attribute:
@@ -330,11 +361,11 @@ def select_property_fact(runtime, request, topic=()):
             continue
         matching.append(fact)
     if len(matching) == 1:
-        return matching[0]
+        return matching[0], proof
     return None
 
 
-def property_input_view(structure, projector, fact, request, *, subject_proof=(), statement_proof=()):
+def property_input_view(structure, projector, fact, request, *, subject_proof=(), statement_proof=(), type_proof=()):
     """Bind the fact and preserve the trained syntax's entire scope."""
     key = fact.proposition.stable_key()
     projected = projector.project(structure.token_values)
@@ -359,6 +390,8 @@ def property_input_view(structure, projector, fact, request, *, subject_proof=()
         span_layout += (subject_proof,)
     if statement_proof:
         span_layout += (statement_proof,)
+    if type_proof:
+        span_layout += (type_proof,)
     carrier = pack_record(FRAME, (NAMESPACE, 1 if request.subject else 3), request.attribute, *span_layout)
     selected = InputRelationCandidate(key, fact.predicate.stable_key(),
         relation.relation_structure_key(), carrier,

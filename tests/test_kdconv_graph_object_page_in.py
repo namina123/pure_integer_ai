@@ -6,6 +6,8 @@ import json
 from functools import partial
 import sqlite3
 
+import pytest
+
 from pure_integer_ai.cognition.shared.identity import (
     GLOBAL_OWNER_SCOPE,
     SourceRef,
@@ -39,16 +41,18 @@ from pure_integer_ai.experiments.trained_property_context import (
     TrainedPropertyTopicContinuations, TrainedTopicReferences, context_graph_digest,
 )
 from pure_integer_ai.experiments.trained_property_construction import (
-    CONSTRUCTION, CONSTRUCTION_GRAPH, ENDING, INTERROGATIVE, PROPERTY_WORD, VALUE_REQUEST, WORD,
+    CONSTRUCTION, CONSTRUCTION_GRAPH, ENDING, INTERROGATIVE, PROPERTY_WORD, TYPED_HEAD, VALUE_REQUEST, WORD,
     PropertyConstruction, TrainedPropertyConstructions, read_property_constructions,
 )
 from pure_integer_ai.experiments.trained_property_question_graph import (
     ATTRIBUTE,
     LITERAL,
     SUBJECT,
+    PropertyQuestion,
     TrainedPropertyQuestionGraph,
     matching_subjects,
     property_input_view,
+    resolve_property_fact,
     select_property_fact,
 )
 from pure_integer_ai.experiments.trained_property_repair import (
@@ -71,6 +75,9 @@ from pure_integer_ai.experiments.trained_property_topic import (
     TrainedTopicGrammar,
     recover_topic,
     topic_hypothesis,
+)
+from pure_integer_ai.experiments.trained_property_types import (
+    SUBJECT_TYPE, TYPE_PROOF, TrainedSubjectTypes, read_subject_types,
 )
 from pure_integer_ai.experiments.trained_response_delivery import (
     GenericResponseGeneration, record_generic_response_delivery,
@@ -322,21 +329,40 @@ def test_pending_property_requires_a_real_delivery_after_cold_reopen(tmp_path) -
         backend.close()
 
 
-def test_delivered_property_repair_preserves_original_domain(tmp_path) -> None:
-    """重开后沿实际交付取回待补域，同属性的域外对象仍不可答。"""
+@pytest.mark.parametrize("typed", (False, True))
+def test_delivered_property_repair_preserves_original_scope(tmp_path, typed) -> None:
+    """重开后沿实际交付取回待补主体的域和类型约束。"""
     attribute, first, second = map(_codes, ("属性", "甲项地点", "乙项作品"))
-    question, operator, ending = map(_codes, ("知道属性吗？", "知道", "吗？"))
+    later_domain = 3 if typed else 1
+    raw = "知道这处地点的属性吗？" if typed else "知道属性吗？"
+    question, operator, ending = map(_codes, (raw, "知道", "吗？"))
+    words = (((VALUE_REQUEST, 1), (operator,)), ((ENDING, 1), (ending,)))
+    head = ()
+    if typed:
+        words += (((TYPED_HEAD, 1), (_codes("这处地点"),)),)
+        head = ((TYPED_HEAD, 1), (LITERAL, ord("的")))
     constructions = TrainedPropertyConstructions(
-        (2,), (((VALUE_REQUEST, 1), (operator,)), ((ENDING, 1), (ending,))),
-        (PropertyConstruction(attribute, 3, ((VALUE_REQUEST, 1), (ATTRIBUTE, *attribute), (ENDING, 1)), (1,)),))
+        (2,), words,
+        (PropertyConstruction(attribute, 3, ((VALUE_REQUEST, 1), *head, (ATTRIBUTE, *attribute), (ENDING, 1)), (1,)),))
     grammar = PropertyRepairGrammar((1,) * 32, ((_codes("是"), _codes("。")),))
     graph = TrainedPropertyQuestionGraph((), repair=grammar, constructions=constructions)
     backend = SQLiteBackend(":memory:")
     try:
         runtime = KdConvStructureRuntime(make_train_context(backend), course_rows=(
             KdConvStructure(3, first, attribute, _codes("取值甲"), 1),
-            KdConvStructure(1, second, attribute, _codes("取值乙"), 1),
+            KdConvStructure(later_domain, second, attribute, _codes("取值乙"), 1),
         ))
+        if typed:
+            source = SourceRef(SOURCE_KIND, 3, 1, GLOBAL_OWNER_SCOPE, VersionBundle())
+            predicates = (_codes("类型特征甲"), _codes("类型特征乙"))
+            subjects = []
+            for kind, name in enumerate((first, second), 1):
+                subject = entity_identity(source, (1, _positive(name))).stable_key()
+                members = tuple(((3, kind), subject, prop, (ordinal,))
+                                for ordinal, prop in enumerate(predicates, 1))
+                subjects.append((subject, members))
+            graph = replace(graph, constructions=None, typed_constructions=constructions,
+                            subject_types=TrainedSubjectTypes((3,) * 32, tuple(sorted(subjects))))
         projector = TrainedInputStructureProjector(())
         database = tmp_path / "scoped-property-repair.sqlite3"
         surface = "请补充对象。"
@@ -346,9 +372,9 @@ def test_delivered_property_repair_preserves_original_domain(tmp_path) -> None:
         for session, subject in enumerate((first, second), 1):
             with TrainedDialogueMemoryGraph(database, session_id=session, input_projector=projector) as memory:
                 memory.user_property_hypothesis = partial(missing_subject_hypothesis, graph, runtime)
-                user = memory.append("知道属性吗？", speaker_kind=1)
+                user = memory.append(raw, speaker_kind=1)
                 observation = memory.intake.result_for_source(user.source).observation_ref
-                prop, dependencies = pending_property(memory, observation, grammar)
+                prop, dependencies = pending_property(memory, observation, grammar, property_graph=graph)
                 assert prop == attribute
                 refs = tuple(MemoryObjectRef.from_stable_key(key) for key in sorted(evidence_keys(dependencies)))
                 state = QueryState(question, roots=(
@@ -365,11 +391,52 @@ def test_delivered_property_repair_preserves_original_domain(tmp_path) -> None:
                 appended = memory.append("".join(map(chr, values)), speaker_kind=1)
                 current = memory.intake.result_for_source(appended.source).observation_ref
                 request, recovered = repaired_property(graph, runtime, memory, current, projector.project(values))
-                assert (request.attribute, request.topic_domain, request.subject) == (attribute, 3, subject)
+                assert (request.attribute, request.topic_domain, request.reference_type, request.subject) == (
+                    attribute, 3, int(typed), subject)
                 assert evidence_keys(recovered) == {ref.stable_key() for ref in refs}
-                assert (select_property_fact(runtime, request) is not None) == (subject == first)
+                assert (select_property_fact(runtime, request, subject_types=graph.subject_types) is not None) == (
+                    subject == first)
+                if typed:
+                    changed = replace(graph, subject_types=replace(graph.subject_types, identity=(4,) * 32))
+                    assert repaired_property(changed, runtime, memory, current, projector.project(values)) is None
     finally:
         backend.close()
+
+
+def test_type_resolution_requires_independent_subject_and_predicates() -> None:
+    """类型证明须来自已确认的主体及至少两种适用的独立谓词。"""
+    name, prop, detail_a, detail_b = map(_codes, ("同一名字", "所问属性", "结构甲", "结构乙"))
+    subject, other = (entity_identity(SourceRef(SOURCE_KIND, domain, 1, GLOBAL_OWNER_SCOPE, VersionBundle()),
+                                      (1, _positive(name))).stable_key() for domain in (1, 2))
+    parent = (5,) * 32
+    provenance = (*parent, 1)
+    good = tuple(sorted(pack_record(SUBJECT_TYPE, (1, 1), subject, predicate, (n,))
+                        for n, predicate in enumerate((prop, detail_a, detail_b), 1)))
+    rival = pack_record(SUBJECT_TYPE, (1, 2), subject, detail_a, (4,))
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.executescript("CREATE TABLE subject_type_owner(provenance BLOB,identity BLOB);"
+                         "CREATE TABLE subject_type(key BLOB);")
+        db.execute("INSERT INTO subject_type_owner VALUES(?,?)",
+                   (encode_integer_tuple(provenance),
+                    encode_integer_tuple(context_graph_digest(SUBJECT_TYPE, provenance, good))))
+        db.executemany("INSERT INTO subject_type VALUES(?)", ((encode_integer_tuple(row),) for row in good))
+        model = read_subject_types(db, parent)
+        db.execute("INSERT INTO subject_type VALUES(?)", (encode_integer_tuple(rival),))
+        identity = context_graph_digest(SUBJECT_TYPE, provenance, tuple(sorted((*good, rival))))
+        db.execute("UPDATE subject_type_owner SET identity=?", (encode_integer_tuple(identity),))
+        conflicting = read_subject_types(db, parent)
+    with closing(SQLiteBackend(":memory:")) as backend:
+        rows = tuple(KdConvStructure(domain, name, prop, _codes("确定值"), 1) for domain in (1, 2))
+        runtime = KdConvStructureRuntime(make_train_context(backend), course_rows=rows)
+        request = PropertyQuestion(name, prop, (), topic_domain=1, reference_type=1)
+        assert resolve_property_fact(runtime, request, subject_types=model) is None
+        assert resolve_property_fact(runtime, request, other, subject_types=model) is None
+        result = resolve_property_fact(runtime, request, subject, subject_types=model)
+        assert result is not None and result[1][0] == TYPE_PROOF
+        weak = replace(model, subjects=((subject, tuple(row for row in model.subjects[0][1]
+                                                        if row[2] != detail_b)),))
+        assert not weak.proof(subject, 1, 1, prop)
+        assert resolve_property_fact(runtime, request, subject, subject_types=conflicting) is None
 
 
 def test_bare_topic_is_scoped_and_requires_its_trained_identity(tmp_path) -> None:
