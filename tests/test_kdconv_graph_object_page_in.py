@@ -71,6 +71,7 @@ from pure_integer_ai.experiments.trained_property_statement import (
     read_statement_question,
     statement_dependencies,
 )
+from pure_integer_ai.experiments.trained_property_named_topics import TrainedNamedPropertyTopics
 from pure_integer_ai.experiments.trained_property_topic import (
     INTRODUCE,
     TrainedTopicGrammar,
@@ -78,7 +79,7 @@ from pure_integer_ai.experiments.trained_property_topic import (
     topic_hypothesis,
 )
 from pure_integer_ai.experiments.trained_property_types import (
-    SUBJECT_TYPE, TYPE_PROOF, TrainedSubjectTypes, read_subject_types,
+    SUBJECT_TYPE, TYPE_PROOF, TrainedReferenceHeads, TrainedSubjectTypes, read_subject_types,
 )
 from pure_integer_ai.experiments.trained_response_delivery import (
     GenericResponseGeneration, record_generic_response_delivery,
@@ -330,9 +331,10 @@ def test_pending_property_requires_a_real_delivery_after_cold_reopen(tmp_path) -
         backend.close()
 
 
-@pytest.mark.parametrize("typed", (False, True))
-def test_delivered_property_repair_preserves_original_scope(tmp_path, typed) -> None:
+@pytest.mark.parametrize("mode", ("domain", "typed", "upgraded"))
+def test_delivered_property_repair_preserves_original_scope(tmp_path, mode) -> None:
     """重开后沿实际交付取回待补主体的域和类型约束。"""
+    typed = mode != "domain"
     attribute, first, second = map(_codes, ("属性", "甲项地点", "乙项作品"))
     later_domain = 3 if typed else 1
     raw = "知道这处地点的属性吗？" if typed else "知道属性吗？"
@@ -364,6 +366,13 @@ def test_delivered_property_repair_preserves_original_scope(tmp_path, typed) -> 
                 subjects.append((subject, members))
             graph = replace(graph, constructions=None, typed_constructions=constructions,
                             subject_types=TrainedSubjectTypes((3,) * 32, tuple(sorted(subjects))))
+        initial = graph
+        if mode == "upgraded":
+            prefix, form = _codes("知道"), _codes("这处地点")
+            frames = ((attribute, ((LITERAL, *prefix, *form, ord("的")), (ATTRIBUTE,), (LITERAL, *ending))),)
+            initial = replace(graph, frames=frames, typed_constructions=None, subject_types=None)
+            heads = TrainedReferenceHeads((4,) * 32, (((3, 1), prefix, form),))
+            graph = replace(initial, subject_types=graph.subject_types, reference_heads=heads)
         projector = TrainedInputStructureProjector(())
         database = tmp_path / "scoped-property-repair.sqlite3"
         surface = "请补充对象。"
@@ -372,10 +381,10 @@ def test_delivered_property_repair_preserves_original_scope(tmp_path, typed) -> 
                             allowed_node_kinds=(filler.object_kind,))
         for session, subject in enumerate((first, second), 1):
             with TrainedDialogueMemoryGraph(database, session_id=session, input_projector=projector) as memory:
-                memory.user_property_hypothesis = partial(missing_subject_hypothesis, graph, runtime)
+                memory.user_property_hypothesis = partial(missing_subject_hypothesis, initial, runtime)
                 user = memory.append(raw, speaker_kind=1)
                 observation = memory.intake.result_for_source(user.source).observation_ref
-                prop, dependencies = pending_property(memory, observation, grammar, property_graph=graph)
+                prop, dependencies = pending_property(memory, observation, grammar, property_graph=initial)
                 assert prop == attribute
                 refs = tuple(MemoryObjectRef.from_stable_key(key) for key in sorted(evidence_keys(dependencies)))
                 state = QueryState(question, roots=(
@@ -397,7 +406,7 @@ def test_delivered_property_repair_preserves_original_scope(tmp_path, typed) -> 
                 assert evidence_keys(recovered) == {ref.stable_key() for ref in refs}
                 assert (select_property_fact(runtime, request, subject_types=graph.subject_types) is not None) == (
                     subject == first)
-                if typed:
+                if mode == "typed":
                     changed = replace(graph, subject_types=replace(graph.subject_types, identity=(4,) * 32))
                     assert repaired_property(changed, runtime, memory, current, projector.project(values)) is None
     finally:
@@ -544,6 +553,56 @@ def test_composed_property_roles_reuse_words_only_at_ordered_positions() -> None
         assert request.layout[-1][2] == len(raw)
     for raw in ("属于该作品哪种类别？", "该作品接近什么类别？", "该作品属于哪种类别？接着聊。"):
         assert graph.match(_codes(raw), ()) is None
+
+
+def test_reference_head_constrains_legacy_request_at_its_original_position() -> None:
+    """旧问式应保存已归纳的类型、原跨度及独立的域限制。"""
+    attr = _codes("数量")
+    head = _codes("该专辑")
+    prefix = _codes("请问")
+    frames = (
+        (attr, ((LITERAL, *prefix, *head, ord("的")), (ATTRIBUTE,), (LITERAL, ord("？")))),
+        (attr, ((ATTRIBUTE,), (LITERAL, *head, ord("？")))),
+    )
+    model = TrainedReferenceHeads((3,) * 32, (((2, 1), prefix, head), ((2, 1), (), head)))
+    graph = TrainedPropertyQuestionGraph(frames, reference_heads=model)
+    parsed = graph.match(_codes("请问该专辑的数量？"), ())
+    assert (parsed.topic_domain, parsed.reference_type, parsed.attribute) == (2, 1, attr)
+    assert parsed.layout[1] == (TYPED_HEAD, len(prefix), len(prefix) + len(head))
+    assert graph.match(_codes("数量该专辑？"), ()).reference_type == 0
+    conflicted = replace(graph, reference_heads=replace(model, members=(
+        *model.members, ((2, 2), prefix, head))))
+    assert conflicted.match(_codes("请问该专辑的数量？"), ()) is None
+
+
+def test_named_property_topic_recovers_even_when_named_value_is_missing(tmp_path) -> None:
+    """完整点名可续接唯一主题，跨进程恢复须回读现行关系身份。"""
+    name, first, second = map(_codes, ("测试地点", "时间", "地址"))
+    grammar = TrainedTopicGrammar(
+        (7,) * 32, ((_codes("《"), _codes("》")),), (_codes("说说"),), (_codes("好吗？"),),
+        (_codes("这里"),), (_codes("什么"),), (_codes("？"),), (_codes("「"),))
+    graph = TrainedPropertyQuestionGraph(
+        ((first, ((SUBJECT,), (ATTRIBUTE,), (LITERAL, ord("？")))),), grammar,
+        named_topics=TrainedNamedPropertyTopics((8,) * 32, (((3,), first),)))
+    projector = TrainedInputStructureProjector(())
+    with closing(SQLiteBackend(":memory:")) as db:
+        runtime = KdConvStructureRuntime(make_train_context(db), course_rows=(
+            KdConvStructure(3, name, second, _codes("东路"), 1),))
+        hook = partial(topic_hypothesis, grammar, runtime, property_graph=graph)
+        database = tmp_path / "named-topic.sqlite3"
+        with TrainedDialogueMemoryGraph(database, input_projector=projector) as memory:
+            memory.user_topic_hypothesis = hook
+            memory.append("测试地点时间？", speaker_kind=1)
+        with TrainedDialogueMemoryGraph(database, input_projector=projector) as memory:
+            memory.user_topic_hypothesis = hook
+            current = memory.append("这里地址是什么？", speaker_kind=1)
+            observation = memory.intake.result_for_source(current.source).observation_ref
+            subject = entity_identity(SourceRef(SOURCE_KIND, 3, 1, GLOBAL_OWNER_SCOPE, VersionBundle()),
+                                      (1, _positive(name))).stable_key()
+            recovered, evidence = recover_topic(memory, observation, grammar, property_graph=graph, runtime=runtime)
+            assert recovered == subject and len(evidence_keys(evidence)) == 3
+            without = replace(graph, named_topics=None)
+            assert recover_topic(memory, observation, grammar, property_graph=without, runtime=runtime) is None
 
 
 def test_indirect_property_request_keeps_value_scope_and_order() -> None:

@@ -23,11 +23,18 @@ from pure_integer_ai.experiments.trained_property_construction import (
 from pure_integer_ai.experiments.trained_property_context import (
     read_property_leads, read_property_topic_continuations, topic_in_domain,
 )
+from pure_integer_ai.experiments.trained_property_named_topics import (
+    TrainedNamedPropertyTopics, read_named_property_topics,
+)
 from pure_integer_ai.experiments.trained_property_repair import PropertyRepairGrammar, read_property_repair
 from pure_integer_ai.experiments.trained_property_statement import TrainedPropertyStatements, read_property_statements
 from pure_integer_ai.experiments.trained_property_topic import INTRODUCE, TrainedTopicGrammar, read_topic_grammar
-from pure_integer_ai.experiments.trained_property_types import TrainedSubjectTypes, read_subject_types
-from pure_integer_ai.experiments.trained_topic_actions import TrainedTopicActions, read_topic_actions
+from pure_integer_ai.experiments.trained_property_types import (
+    TrainedReferenceHeads, TrainedSubjectTypes, read_reference_heads, read_subject_types,
+)
+from pure_integer_ai.experiments.trained_topic_actions import (
+    TrainedTopicActions, read_topic_actions, read_topic_statement_extension,
+)
 from pure_integer_ai.experiments.trained_topic_followups import read_topic_followups
 from pure_integer_ai.storage.integer_codec import decode_integer_tuple, encode_integer_tuple
 
@@ -84,6 +91,8 @@ class TrainedPropertyQuestionGraph:
     subject_types: TrainedSubjectTypes | None = None
     typed_constructions: TrainedPropertyConstructions | None = None
     role_compositions: TrainedPropertyConstructions | None = None
+    reference_heads: TrainedReferenceHeads | None = None
+    named_topics: TrainedNamedPropertyTopics | None = None
 
     @property
     def aliases(self):
@@ -156,8 +165,15 @@ class TrainedPropertyQuestionGraph:
                     body, self._subject_choices(body, subjects), blocked, typed=typed))
             else:
                 local = self._match_frames(body, subjects)
+            local = self._bind_reference_heads(body, local)
             matches.update(self._offset(local, offset) if offset else local)
         return matches
+
+    def _bind_reference_heads(self, values, requests):
+        """以同段有序头部约束完整旧问式，冲突读法保持未决。"""
+        if self.reference_heads is None:
+            return requests
+        return (bound for request in requests if (bound := self.reference_heads.constrain(values, request)) is not None)
 
     @staticmethod
     def _offset(requests, offset):
@@ -214,7 +230,7 @@ class TrainedPropertyQuestionGraph:
             references = grammar.references
             reference = references.match(last) if references is not None else None
             local = (self._in_scope(last, rest_subjects, constructions, typed=typed) if constructions is not None else
-                     self._match_frames(last, rest_subjects))
+                     self._bind_reference_heads(last, self._match_frames(last, rest_subjects)))
             for request in local:
                 if request.subject:
                     continue
@@ -255,6 +271,10 @@ def read_property_question_graph(path):
         composition_parent = (*type_parent, *subject_types.identity, *typed_constructions.identity
                               ) if typed_constructions is not None else ()
         role_compositions = read_property_constructions(db, composition_parent, composed=True)
+        turn_parent = (*composition_parent, *role_compositions.identity) if role_compositions is not None else ()
+        heads = read_reference_heads(db, turn_parent)
+        named_topics = read_named_property_topics(db, (*turn_parent, *heads.identity) if heads is not None else ())
+        actions = read_topic_statement_extension(db, turn_parent, actions, topic_grammar)
         if continuations is not None:
             if topic_grammar is None:
                 raise ValueError("属性追问语境缺少父主题图")
@@ -264,7 +284,7 @@ def read_property_question_graph(path):
         raise ValueError("trained property question graph identity differs")
     return TrainedPropertyQuestionGraph(
         tuple(_read_frame(key) for key in keys), topic_grammar, joins, repair, leads, constructions, statements,
-        actions, subject_types, typed_constructions, role_compositions)
+        actions, subject_types, typed_constructions, role_compositions, heads, named_topics)
 
 
 def _read_property_joins(db, grammar):
@@ -330,8 +350,8 @@ def select_property_fact(runtime, request, topic=(), *, subject_types=None):
     return selected[0] if selected is not None else None
 
 
-def resolve_property_fact(runtime, request, topic=(), *, subject_types=None):
-    """先确定唯一主体，核对类型约束，再选取唯一 Core 属性。"""
+def bind_property_subject(runtime, request, topic=()):
+    """获取独立主体及其图邻接关系，属性值不参与消歧。"""
     if topic and request.subject_key and topic != request.subject_key:
         return None
     topic = topic or request.subject_key
@@ -350,6 +370,15 @@ def resolve_property_fact(runtime, request, topic=(), *, subject_types=None):
             return None
     else:
         return None
+    return topic, available
+
+
+def resolve_property_fact(runtime, request, topic=(), *, subject_types=None):
+    """先确定唯一主体，核对类型约束，再选取唯一 Core 属性。"""
+    bound = bind_property_subject(runtime, request, topic)
+    if bound is None:
+        return None
+    topic, available = bound
     proof = ()
     if request.reference_type:
         if subject_types is None:

@@ -20,6 +20,7 @@ from pure_integer_ai.experiments.trained_property_context import (
     read_topic_references, topic_in_domain,
 )
 from pure_integer_ai.experiments.trained_topic_followups import TOPIC_FOLLOWUP, TrainedTopicFollowups
+from pure_integer_ai.experiments.trained_property_named_topics import NAMED_PROPERTY_TOPIC, named_property_topic
 from pure_integer_ai.experiments.trained_property_types import TYPED_TOPIC, typed_topic_signal
 from pure_integer_ai.experiments.trained_topic_actions import (
     TOPIC_ACTION, bound_statement_fact, read_topic_action, topic_action_readings,
@@ -221,12 +222,16 @@ def topic_hypothesis(grammar, runtime, structure, source, *, property_graph=None
     names = matching_subjects(runtime, values)
     aliases = grammar.introduction_aliases(values)
     recognized = grammar.read(values, tuple(sorted(set(names) | aliases.keys())))
+    named = None
+    if (property_graph is not None and property_graph.named_topics is not None and repair_scope(structure)
+            and (recognized is None or recognized[0] == CONTINUE)):
+        named = named_property_topic(property_graph, runtime, values, names)
     reference = None
     if (grammar.references is not None and not names and not aliases and not grammar.has_title_brackets(values)
             and not any(_contains(values, word) for word in grammar.blocked)):
         reference = grammar.references.match(values)
     typed = None
-    if (property_graph is not None and property_graph.typed_constructions is not None
+    if (named is None and property_graph is not None and property_graph.typed_constructions is not None
             and not names and not grammar._alias_mentions(values) and repair_scope(structure)
             and (recognized is None or recognized[0] == CONTINUE)):
         request = property_graph.match(values, ())
@@ -235,20 +240,24 @@ def topic_hypothesis(grammar, runtime, structure, source, *, property_graph=None
     subject = ()
     forms = ()
     extra = ()
-    if (typed is None and reference is None and grammar.followups is not None
+    if (named is None and typed is None and reference is None and grammar.followups is not None
             and (recognized is None or recognized[0] == CONTINUE)
             and not names and not grammar._alias_mentions(values) and repair_scope(structure)):
         extra = grammar.followups.readings(values, grammar)
         if len(extra) > 1:
             return None
     actions = ()
-    if (typed is None and reference is None and not extra and property_graph is not None
+    if (named is None and typed is None and reference is None and not extra and property_graph is not None
             and property_graph.topic_actions is not None
             and (recognized is None or recognized[0] == CONTINUE) and repair_scope(structure)):
         actions = topic_action_readings(property_graph, runtime, values)
         if len(actions) > 1:
             return None
-    if typed is not None:
+    if named is not None:
+        kind = INTRODUCE
+        subject, span, proof = named
+        forms = (proof,)
+    elif typed is not None:
         kind, span = CONTINUE, (0, len(values))
         forms = (typed_topic_signal(property_graph, typed),)
     elif reference is not None:
@@ -281,7 +290,7 @@ def topic_hypothesis(grammar, runtime, structure, source, *, property_graph=None
         kind, span = CONTINUE, (0, len(values))
         forms = (pack_record(TOPIC_PROPERTY, continuations.identity, request.attribute, (request.topic_domain,),
                              *request.layout),)
-    if kind == INTRODUCE:
+    if kind == INTRODUCE and named is None:
         target = aliases.get(name)
         if (grammar.aliases is not None and grammar.aliases.conflicted(name)) or (target and name in names):
             return None
@@ -331,6 +340,7 @@ def _continuation_domains(grammar, form, span):
 def recover_topic(memory, current, grammar, *, property_graph=None, runtime=None):
     """Follow consecutive admitted user acts back to an explicit, unique introduction."""
     from pure_integer_ai.experiments.trained_dialogue_memory_graph import MemoryActiveStructures
+    from pure_integer_ai.experiments.trained_property_question_graph import matching_subjects
 
     refs = memory.preceding_user_observations(current, history_turns=HISTORY_TURNS)
     if not refs:
@@ -392,6 +402,14 @@ def recover_topic(memory, current, grammar, *, property_graph=None, runtime=None
             domains = allowed if domains is None else domains.intersection(allowed)
             if not domains:
                 return None
+        elif kind == INTRODUCE and forms and forms[0][:1] == (NAMED_PROPERTY_TOPIC,):
+            if property_graph is None or runtime is None or len(forms) != 1:
+                return None
+            record = memory.intake.source_intake.repository.read(observed.source_hash)
+            values = tuple(map(ord, record.raw_text))
+            if record.source_key != source or named_property_topic(
+                    property_graph, runtime, values, matching_subjects(runtime, values)) != (subject, span, forms[0]):
+                return None
         elif kind == INTRODUCE:
             if any(not member for member in forms):
                 return None
@@ -412,6 +430,14 @@ def recover_topic(memory, current, grammar, *, property_graph=None, runtime=None
             if forms and (not grammar.bare_identity or forms != [
                     pack_record(BARE_TOPIC_GRAPH, grammar.bare_identity)]):
                 return None
+        if (kind == CONTINUE and property_graph is not None and property_graph.reference_heads is not None
+                and (not forms or forms[0][:1] not in ((TOPIC_ACTION,), (TYPED_TOPIC,)))):
+            record = memory.intake.source_intake.repository.read(observed.source_hash)
+            if record.source_key != source:
+                return None
+            request = property_graph.match(tuple(map(ord, record.raw_text)), ())
+            if request is not None and request.reference_type:
+                typed_requests.append(request)
         observations.append(replace(observed, hypothesis_keys=(item.hypothesis_key,)))
         admitted.append(item)
         supports.extend(witnesses)

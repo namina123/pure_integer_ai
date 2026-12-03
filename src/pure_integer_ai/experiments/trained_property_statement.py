@@ -100,7 +100,8 @@ def read_statement_question(graph, runtime, structure):
     action = read_topic_action(graph, runtime, values)
     if action is None or action.request is None:
         return None
-    return StatementQuestion(graph.topic_actions.identity, action.statement_member(), action.span[1:], action.request)
+    return StatementQuestion(action.origin or graph.topic_actions.identity, action.statement_member(),
+                             action.span[1:], action.request)
 
 
 def property_context_hypothesis(graph, runtime, structure, source):

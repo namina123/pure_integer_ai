@@ -136,6 +136,16 @@ def _pending_property(memory, observation, grammar, *, active=None, property_gra
         if len(scope) != 1 or len(scope[0]) != 1 or scope[0][0] < 1:
             return None
         domain = scope[0][0]
+    if not reference_type and property_graph is not None and property_graph.reference_heads is not None:
+        record = memory.intake.source_intake.repository.read(observed.source_hash)
+        if record.source_key != source or len(record.raw_text) != width:
+            return None
+        request = property_graph.match(tuple(map(ord, record.raw_text)), ())
+        if (request is None or request.subject or request.attribute != attribute
+                or (domain and request.topic_domain not in (0, domain))):
+            return None
+        domain = request.topic_domain or domain
+        reference_type = request.reference_type
     dependencies = MemoryActiveStructures(
         (replace(observed, hypothesis_keys=(hypothesis.hypothesis_key,)),), matches, witnesses)
     return attribute, dependencies, domain, reference_type

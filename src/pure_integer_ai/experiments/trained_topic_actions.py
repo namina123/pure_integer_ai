@@ -1,6 +1,6 @@
 """Project grounded statements and polar questions as ordered topic actions."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 from pure_integer_ai.cognition.understanding.query_open_roles import pack_record
@@ -13,6 +13,7 @@ if TYPE_CHECKING:
 
 
 TOPIC_ACTION = 93303
+TOPIC_STATEMENT_EXTENSION = 93310
 STATEMENT, POLAR, VALUE_REQUEST = 1, 2, 3
 
 
@@ -21,6 +22,8 @@ class TrainedTopicActions:
     identity: tuple[int, ...]
     statements: tuple
     polar_questions: tuple
+    statement_identity: tuple[int, ...] = ()
+    additional_statements: tuple = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,10 +33,12 @@ class TopicAction:
     value: tuple[int, ...] = ()
     ending: tuple = ()
     request: "PropertyQuestion | None" = None
+    origin: tuple[int, ...] = ()
 
     def signal(self, model):
         """Bind the ordered spans and optional trailing obligation to a graph."""
-        return pack_record(TOPIC_ACTION, model, pack_record(TOPIC_ACTION, *self.member), self.span, *self.ending)
+        return pack_record(TOPIC_ACTION, self.origin or model, pack_record(TOPIC_ACTION, *self.member),
+                           self.span, *self.ending)
 
     def statement_member(self):
         (_, domain), prop, left, right, stop = self.member
@@ -61,6 +66,21 @@ def read_topic_actions(db, parent, grammar):
         else:
             raise ValueError("invalid topic action kind or layout")
     return TrainedTopicActions(identity, tuple(statements), tuple(polar_questions))
+
+
+def read_topic_statement_extension(db, parent, model, grammar):
+    """追加局部陈述关系，旧成员继续引用各自的原训练身份。"""
+    identity, members = _read_members(db, "topic_statement_extension", TOPIC_STATEMENT_EXTENSION, parent)
+    if not identity:
+        return model
+    for (kind, domain), prop, left, right, stop in members:
+        if (kind != STATEMENT or domain < 1 or not _valid_units(prop)
+                or not 1 <= len(left) + len(right) <= 24 or stop not in grammar.clause_boundaries
+                or any(part and not _valid_units(part) for part in (left, right))):
+            raise ValueError("话轮陈述增量成员非法")
+    if set(members).intersection(model.statements):
+        raise ValueError("话轮陈述增量与原训练成员重复")
+    return replace(model, statement_identity=identity, additional_statements=members)
 
 
 def _statement_starts(values, grammar):
@@ -106,6 +126,23 @@ def _trailing_actions(graph, runtime, values, start):
     return (*rows, (request.topic_domain, proof, request))
 
 
+def _maximal_statement_spans(matches):
+    """仅在动作、属性和后问一致时采用覆盖更多连接词的值边界。"""
+    by_scope = {}
+    for item in matches:
+        scope = item.member[:2], item.span[0], item.span[-1], item.ending
+        by_scope.setdefault(scope, []).append(item)
+    for rows in by_scope.values():
+        if not any(item.origin for item in rows):
+            yield from rows
+            continue
+        for item in rows:
+            _, left, right, _ = item.span
+            if not any(other.span[1] >= left and other.span[2] <= right
+                       and other.span[1:3] != (left, right) for other in rows):
+                yield item
+
+
 def topic_action_readings(graph, runtime, values):
     """Read one whole turn without using a value to identify its subject."""
     from pure_integer_ai.experiments.trained_property_question_graph import has_property_subject_mention
@@ -121,8 +158,10 @@ def topic_action_readings(graph, runtime, values):
         for prefix, tail in followup_clauses(values, grammar):
             matches.update(_polar_matches(model, tail, sum(map(len, prefix))))
     trailing = {len(values): ((0, (), None),)}
+    statements = (*((member, ()) for member in model.statements),
+                  *((member, model.statement_identity) for member in model.additional_statements))
     for start in _statement_starts(values, grammar):
-        for member in model.statements:
+        for member, origin in statements:
             (_, domain), prop, left, right, stop = member
             begin = start + len(left)
             if values[start:begin] != left:
@@ -141,11 +180,12 @@ def topic_action_readings(graph, runtime, values):
                 for other, proof, request in trailing[split]:
                     if other not in (0, domain) or (request is not None and request.attribute == prop):
                         continue
-                    matches.add(TopicAction(member, (start, begin, end, split), values[begin:end], proof, request))
+                    matches.add(TopicAction(member, (start, begin, end, split), values[begin:end],
+                                            proof, request, origin))
 
     if not matches or graph.match(values, ()) is not None:
         return ()
-    return tuple(sorted(matches, key=lambda item: item.signal(model.identity)))
+    return tuple(sorted(_maximal_statement_spans(matches), key=lambda item: item.signal(model.identity)))
 
 
 def read_topic_action(graph, runtime, values):
