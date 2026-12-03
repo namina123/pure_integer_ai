@@ -11,13 +11,14 @@ from pure_integer_ai.cognition.understanding.query_memory_candidates import (
     MEMORY_CANDIDATE_VERSION, MEMORY_CATEGORY_PROPERTY_STATEMENT,
 )
 from pure_integer_ai.cognition.understanding.query_open_roles import pack_record
-from pure_integer_ai.experiments.kdconv_structure_bridge import NAMESPACE, ROLE_SUBJECT, ROLE_VALUE
+from pure_integer_ai.experiments.kdconv_structure_bridge import NAMESPACE, ROLE_SUBJECT
 from pure_integer_ai.experiments.trained_property_context import _read_members, _valid_units
 from pure_integer_ai.experiments.trained_property_repair import missing_subject_hypothesis, repair_scope
 from pure_integer_ai.experiments.trained_property_topic import recover_topic
 from pure_integer_ai.experiments.trained_response_context import (
     DeliveredFactualResponseContext, restore_response_contexts,
 )
+from pure_integer_ai.experiments.trained_topic_actions import bound_statement_fact, read_topic_action
 
 if TYPE_CHECKING:
     from pure_integer_ai.experiments.trained_property_question_graph import PropertyQuestion
@@ -94,7 +95,12 @@ def read_statement_question(graph, runtime, structure):
                 continue
             matches.add(StatementQuestion(graph.statements.identity, member, (len(left), end, split),
                                           next(graph._offset((question,), split))))
-    return next(iter(matches)) if len(matches) == 1 else None
+    if matches:
+        return next(iter(matches)) if len(matches) == 1 else None
+    action = read_topic_action(graph, runtime, values)
+    if action is None or action.request is None:
+        return None
+    return StatementQuestion(graph.topic_actions.identity, action.statement_member(), action.span[1:], action.request)
 
 
 def property_context_hypothesis(graph, runtime, structure, source):
@@ -136,12 +142,12 @@ def statement_dependencies(memory, current, values, signal):
                                   hypotheses, evidence)
 
 
-def statement_topic(memory, current, graph):
+def statement_topic(memory, current, graph, *, runtime=None):
     """用已授权用户引入或紧邻事实交付绑定主体，竞争时保持未决。"""
     from pure_integer_ai.experiments.trained_dialogue_memory_graph import MemoryActiveStructures
     from pure_integer_ai.experiments.trained_property_history import allows_delivered_property_subject
 
-    user = recover_topic(memory, current, graph.topic_grammar)
+    user = recover_topic(memory, current, graph.topic_grammar, property_graph=graph, runtime=runtime)
     before = observation_reference_source(current).document_id
     refs = tuple(ref for ref in memory._preceding_response_refs()
                  if observation_reference_source(ref).document_id == before - 1)
@@ -160,7 +166,8 @@ def statement_topic(memory, current, graph):
     if user is not None:
         return user if user[0] == topic else None
     context, = delivered
-    if not allows_delivered_property_subject(memory, context, graph.topic_grammar, topic):
+    if not allows_delivered_property_subject(
+            memory, context, graph.topic_grammar, topic, property_graph=graph, runtime=runtime):
         return None
     key = context.hypothesis.stable_key()
     observations = tuple(replace(row, hypothesis_keys=(key,)) for row in active.observations
@@ -175,16 +182,11 @@ def statement_topic(memory, current, graph):
 
 def check_statement_fact(runtime, topic, structure, reading, signal):
     """先按主体和属性独立选取唯一 Core 命题，再比对原值区间。"""
-    from pure_integer_ai.experiments.trained_property_question_graph import PropertyQuestion, select_property_fact
-
-    (domain,), prop, *_ = reading.member
-    fact = select_property_fact(runtime, PropertyQuestion((), prop, (), topic_domain=domain), topic)
-    if fact is None:
-        return None
-    binding, = (item for item in fact.bindings if item.role.components[-2:] == (NAMESPACE, ROLE_VALUE))
     start, end, _ = reading.span
-    if structure.token_values[start:end] != tuple(map(ord, binding.surface)):
+    premise = bound_statement_fact(runtime, topic, reading.member, structure.token_values[start:end])
+    if premise is None:
         return None
+    fact, binding = premise
     proposition = fact.proposition.stable_key()
     source = (fact.source_hash,)
     proof = pack_record(STATEMENT_PROOF, signal, topic, proposition, source,

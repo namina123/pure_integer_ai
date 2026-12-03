@@ -75,6 +75,7 @@ from pure_integer_ai.experiments.trained_property_topic import (
 from pure_integer_ai.experiments.trained_response_delivery import (
     GenericResponseGeneration, record_generic_response_delivery,
 )
+from pure_integer_ai.experiments.trained_topic_actions import POLAR, STATEMENT, TrainedTopicActions
 from pure_integer_ai.experiments.trained_topic_followups import TrainedTopicFollowups
 from pure_integer_ai.storage.integer_codec import encode_integer_tuple
 from pure_integer_ai.storage.backend import SQLiteBackend
@@ -636,6 +637,67 @@ def test_ordered_followup_keeps_topic_without_answering_the_intermediate_questio
                 assert recover_topic(memory, current, active) is None
     finally:
         backend.close()
+
+
+def test_topic_action_rechecks_statement_value_after_reopen(tmp_path) -> None:
+    first, second, address, hours = map(_codes, ("甲项地点", "乙项地点", "地址", "开放时间"))
+    actions = TrainedTopicActions(
+        (2,) * 32,
+        tuple(((STATEMENT, 3), address, _codes("地址是"), (), _codes(mark)) for mark in ("。", "，")),
+        (((POLAR, 3), hours, _codes("这里对外"), _codes("开放"), _codes("吗？")),),
+    )
+    grammar = TrainedTopicGrammar(
+        (1,) * 32, ((_codes("《"), _codes("》")),), (_codes("谈谈"),), (_codes("好吗？"),),
+        (_codes("这"),), (_codes("什么"),), (_codes("？"),), (_codes("「"),),
+        clause_boundaries=(_codes("，"), _codes("。")), neutral_clauses=(_codes("嗯"),),
+    )
+    graph = TrainedPropertyQuestionGraph(
+        ((hours, ((ATTRIBUTE,), (LITERAL, *_codes("是什么？")))),),
+        grammar, statements=TrainedPropertyStatements((3,) * 32, ()), topic_actions=actions,
+    )
+    projector = TrainedInputStructureProjector(())
+    with closing(SQLiteBackend(":memory:")) as backend:
+        context = make_train_context(backend)
+        KdConvStructureRuntime(context, course_rows=(
+            KdConvStructure(3, first, address, _codes("东门，甲区"), 1),
+            KdConvStructure(3, first, hours, _codes("午后"), 1),
+            KdConvStructure(3, second, address, _codes("西门，乙区"), 1),
+            KdConvStructure(3, second, hours, _codes("上午"), 1),
+        ))
+        runtime = KdConvStructureRuntime(context, materialize=False)
+        bridge = partial(topic_hypothesis, grammar, runtime, property_graph=graph)
+        database = tmp_path / "topic-actions.sqlite3"
+        opening = "谈谈《甲项地点》好吗？"
+        question = "开放时间是什么？"
+        with TrainedDialogueMemoryGraph(database, input_projector=projector) as memory:
+            memory.user_topic_hypothesis = bridge
+            memory.append(opening, speaker_kind=1)
+            memory.append("嗯，地址是东门，甲区，这里对外开放吗？", speaker_kind=1)
+        with TrainedDialogueMemoryGraph(database, input_projector=projector) as memory:
+            memory.user_topic_hypothesis = bridge
+            request = memory.append(question, speaker_kind=1)
+            current = memory.intake.result_for_source(request.source).observation_ref
+            subject, uses = recover_topic(memory, current, grammar, property_graph=graph, runtime=runtime)
+            assert [row.turn_seq for row in uses.observations] == [1, 2]
+            assert len(evidence_keys(uses)) == 6
+            assert select_property_fact(runtime, graph.match(_codes(question), ()), subject) is not None
+            changed = replace(graph, topic_actions=replace(actions, identity=(4,) * 32))
+            assert recover_topic(memory, current, grammar, property_graph=changed, runtime=runtime) is None
+
+            for middle in ("地址是西门，乙区。", "「地址是东门，甲区。」",
+                           "这里对外开放吗？地址是东门，甲区。", "地址是东门，甲区，乙项地点开放吗？"):
+                memory.append(opening, speaker_kind=1)
+                memory.append(middle, speaker_kind=1)
+                request = memory.append(question, speaker_kind=1)
+                current = memory.intake.result_for_source(request.source).observation_ref
+                assert recover_topic(memory, current, grammar, property_graph=graph, runtime=runtime) is None
+
+        values = _codes("嗯，地址是东门，甲区，开放时间是什么？")
+        structure = projector.project(values)
+        reading = read_statement_question(graph, runtime, structure)
+        assert reading is not None and values[reading.span[0]:reading.span[1]] == _codes("东门，甲区")
+        assert reading.request.layout[0] == (LITERAL, 0, reading.span[2])
+        assert check_statement_fact(runtime, subject, structure, reading, reading.signal((9,))) is not None
 
 
 def test_statement_checks_a_unique_property_of_the_independently_selected_subject():

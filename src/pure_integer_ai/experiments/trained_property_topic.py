@@ -20,6 +20,9 @@ from pure_integer_ai.experiments.trained_property_context import (
     read_topic_references, topic_in_domain,
 )
 from pure_integer_ai.experiments.trained_topic_followups import TOPIC_FOLLOWUP, TrainedTopicFollowups
+from pure_integer_ai.experiments.trained_topic_actions import (
+    TOPIC_ACTION, bound_statement_fact, read_topic_action, topic_action_readings,
+)
 from pure_integer_ai.storage.integer_codec import decode_integer_tuple, encode_integer_tuple
 
 
@@ -208,6 +211,7 @@ def read_bare_topic_pairs(db, topic_identity):
 def topic_hypothesis(grammar, runtime, structure, source, *, property_graph=None):
     """在本轮用户观察中记录有完整语法证据的主题动作。"""
     from pure_integer_ai.experiments.trained_property_question_graph import matching_subjects, subject_binding
+    from pure_integer_ai.experiments.trained_property_repair import repair_scope
 
     if (structure is None or structure.graph_object_keys or structure.assertion_scope_bindings
             or structure.relation_question_bindings or structure.operation_request_bindings):
@@ -225,13 +229,17 @@ def topic_hypothesis(grammar, runtime, structure, source, *, property_graph=None
     extra = ()
     if (reference is None and grammar.followups is not None
             and (recognized is None or recognized[0] == CONTINUE)
-            and not names and not grammar._alias_mentions(values)):
-        from pure_integer_ai.experiments.trained_property_repair import repair_scope
-
-        if repair_scope(structure):
-            extra = grammar.followups.readings(values, grammar)
-            if len(extra) > 1:
-                return None
+            and not names and not grammar._alias_mentions(values) and repair_scope(structure)):
+        extra = grammar.followups.readings(values, grammar)
+        if len(extra) > 1:
+            return None
+    actions = ()
+    if (reference is None and not extra and property_graph is not None
+            and property_graph.topic_actions is not None
+            and (recognized is None or recognized[0] == CONTINUE) and repair_scope(structure)):
+        actions = topic_action_readings(property_graph, runtime, values)
+        if len(actions) > 1:
+            return None
     if reference is not None:
         domain, head, tail = reference
         kind, span = CONTINUE, (0, len(head))
@@ -245,11 +253,12 @@ def topic_hypothesis(grammar, runtime, structure, source, *, property_graph=None
                                         or request.topic_domain not in (0, domain)):
                 return None
         kind, span, forms = CONTINUE, (0, len(values)), extra
+    elif actions:
+        kind, span = CONTINUE, (0, len(values))
+        forms = (actions[0].signal(property_graph.topic_actions.identity),)
     elif recognized is not None:
         kind, name, span = recognized
     else:
-        from pure_integer_ai.experiments.trained_property_repair import repair_scope
-
         continuations = grammar.property_continuations
         if (property_graph is None or continuations is None or not repair_scope(structure)
                 or len(values) > 256 or names or grammar._alias_mentions(values)
@@ -308,7 +317,7 @@ def _continuation_domains(grammar, form, span):
     return set()
 
 
-def recover_topic(memory, current, grammar):
+def recover_topic(memory, current, grammar, *, property_graph=None, runtime=None):
     """Follow consecutive admitted user acts back to an explicit, unique introduction."""
     from pure_integer_ai.experiments.trained_dialogue_memory_graph import MemoryActiveStructures
 
@@ -321,6 +330,7 @@ def recover_topic(memory, current, grammar):
     hypotheses = {row.hypothesis_key: row for row in active.hypotheses if row.hypothesis_kind[0] == TOPIC_SIGNAL}
     evidence = {row.evidence_key: row for row in active.evidence if row.hypothesis_key in hypotheses}
     observations, admitted, supports = [], [], []
+    premises = []
     domains = None
     for observed in sorted(active.observations, key=lambda row: row.turn_seq, reverse=True):
         candidates = tuple(hypotheses[key] for key in observed.hypothesis_keys if key in hypotheses)
@@ -341,7 +351,21 @@ def recover_topic(memory, current, grammar):
         if forms and kind == CONTINUE:
             if len(forms) != 1:
                 return None
-            allowed = _continuation_domains(grammar, forms[0], span)
+            form = forms[0]
+            if form and form[0] == TOPIC_ACTION:
+                if property_graph is None or property_graph.topic_actions is None or runtime is None:
+                    return None
+                record = memory.intake.source_intake.repository.read(observed.source_hash)
+                if record.source_key != source or len(record.raw_text) != span[1] or span[0] != 0:
+                    return None
+                action = read_topic_action(property_graph, runtime, tuple(map(ord, record.raw_text)))
+                if action is None or action.signal(property_graph.topic_actions.identity) != form:
+                    return None
+                allowed = {action.member[0][1]}
+                if action.value:
+                    premises.append(action)
+            else:
+                allowed = _continuation_domains(grammar, form, span)
             domains = allowed if domains is None else domains.intersection(allowed)
             if not domains:
                 return None
@@ -370,6 +394,9 @@ def recover_topic(memory, current, grammar):
         supports.extend(witnesses)
         if kind == INTRODUCE:
             if domains is not None and not any(topic_in_domain(subject, domain) for domain in domains):
+                return None
+            if any(bound_statement_fact(runtime, subject, action.statement_member(), action.value) is None
+                   for action in reversed(premises)):
                 return None
             return subject, MemoryActiveStructures(tuple(reversed(observations)),
                 tuple(sorted(admitted, key=lambda row: row.hypothesis_key)),

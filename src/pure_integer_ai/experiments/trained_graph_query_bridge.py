@@ -3215,7 +3215,8 @@ class TrainedGraphQueryBridge:
             return structure
         from pure_integer_ai.experiments.trained_property_topic import recover_topic
 
-        recovered = (recover_topic(self.memory, self._input_observation_ref, graph.topic_grammar)
+        recovered = (recover_topic(self.memory, self._input_observation_ref, graph.topic_grammar,
+                                   property_graph=graph, runtime=self.kdconv_runtime)
                      if graph.topic_grammar is not None else None)
         if recovered is None:
             if graph.repair is not None:
@@ -3258,7 +3259,7 @@ class TrainedGraphQueryBridge:
             return structure
         signal = reading.signal(observation_reference_source(current).stable_key())
         observed = statement_dependencies(self.memory, current, structure.token_values, signal)
-        recovered = statement_topic(self.memory, current, graph) if observed is not None else None
+        recovered = statement_topic(self.memory, current, graph, runtime=self.kdconv_runtime) if observed is not None else None
         if recovered is None:
             return structure
         topic, dependencies = recovered
@@ -3655,7 +3656,9 @@ class TrainedGraphQueryBridge:
             if graph.topic_grammar is not None and graph.aliases is not None and graph.aliases.competes(topic):
                 from pure_integer_ai.experiments.trained_property_history import allows_delivered_property_subject
 
-                if not all(allows_delivered_property_subject(self.memory, context, graph.topic_grammar, topic)
+                if not all(allows_delivered_property_subject(
+                               self.memory, context, graph.topic_grammar, topic,
+                               property_graph=graph, runtime=self.kdconv_runtime)
                            for context in contexts if any(is_subject(slot.role) for slot in context.slots)):
                     return self._restore_user_property_topic(input_structure, property_request, graph)
             return self._apply_trained_property_question(input_structure, property_request, topic=topic)

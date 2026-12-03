@@ -46,7 +46,7 @@ def _has_current_subject_proof(memory, context, subject, aliases, used):
     return False
 
 
-def allows_delivered_property_subject(memory, context, grammar, subject):
+def allows_delivered_property_subject(memory, context, grammar, subject, *, property_graph=None, runtime=None):
     """沿实际采用的相邻交付回找主体证据，并按现行竞争图复验。"""
     aliases = grammar.aliases
     if aliases is None or not aliases.competes(subject):
@@ -60,7 +60,7 @@ def allows_delivered_property_subject(memory, context, grammar, subject):
         used = {ref.stable_key() for ref in episodes[0].used_memory_refs}
         if _has_current_subject_proof(memory, context, subject, aliases, used):
             return True
-        topic = recover_topic(memory, context.input_observation, grammar)
+        topic = recover_topic(memory, context.input_observation, grammar, property_graph=property_graph, runtime=runtime)
         if topic is not None and topic[0] == subject and evidence_keys(topic[1]).issubset(used):
             return True
         preceding = observation_reference_source(context.input_observation).document_id - 1

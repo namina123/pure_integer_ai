@@ -26,6 +26,7 @@ from pure_integer_ai.experiments.trained_property_context import (
 from pure_integer_ai.experiments.trained_property_repair import PropertyRepairGrammar, read_property_repair
 from pure_integer_ai.experiments.trained_property_statement import TrainedPropertyStatements, read_property_statements
 from pure_integer_ai.experiments.trained_property_topic import INTRODUCE, TrainedTopicGrammar, read_topic_grammar
+from pure_integer_ai.experiments.trained_topic_actions import TrainedTopicActions, read_topic_actions
 from pure_integer_ai.experiments.trained_topic_followups import read_topic_followups
 from pure_integer_ai.storage.integer_codec import decode_integer_tuple, encode_integer_tuple
 
@@ -77,6 +78,7 @@ class TrainedPropertyQuestionGraph:
     request_leads: tuple[tuple[int, ...], ...] = ()
     constructions: TrainedPropertyConstructions | None = None
     statements: TrainedPropertyStatements | None = None
+    topic_actions: TrainedTopicActions | None = None
 
     @property
     def aliases(self):
@@ -232,6 +234,8 @@ def read_property_question_graph(path):
         followups = read_topic_followups(db, statement_parent, topic_grammar)
         if followups is not None:
             topic_grammar = replace(topic_grammar, followups=followups)
+        action_parent = (*statement_parent, *statements.identity, *followups.identity) if statements and followups else ()
+        actions = read_topic_actions(db, action_parent, topic_grammar)
         if continuations is not None:
             if topic_grammar is None:
                 raise ValueError("属性追问语境缺少父主题图")
@@ -240,7 +244,7 @@ def read_property_question_graph(path):
     if not identity or not keys or digest != graph_digest(identity, keys):
         raise ValueError("trained property question graph identity differs")
     return TrainedPropertyQuestionGraph(
-        tuple(_read_frame(key) for key in keys), topic_grammar, joins, repair, leads, constructions, statements)
+        tuple(_read_frame(key) for key in keys), topic_grammar, joins, repair, leads, constructions, statements, actions)
 
 
 def _read_property_joins(db, grammar):
