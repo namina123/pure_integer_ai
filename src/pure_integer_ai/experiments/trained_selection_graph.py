@@ -18,7 +18,7 @@ from pure_integer_ai.experiments.trained_selection_details import index_detail_t
 from pure_integer_ai.experiments.trained_selection_turns import (
     LEADING_CLAUSE, MAX_LITERAL_WIDTH, SURFACE_ROLES, TRAILING_CLAUSE, index_turn_starts, read_turn, starting_turns,
 )
-from pure_integer_ai.experiments.trained_selection_values import TypedConditionForm, read_typed_forms, read_typed_values
+from pure_integer_ai.experiments.trained_selection_values import read_typed_forms, read_typed_values
 from pure_integer_ai.storage.integer_codec import decode_integer_tuple, encode_integer_tuple
 
 
@@ -166,10 +166,10 @@ class TrainedSelectionGraph:
     typed_witnesses: dict = field(default_factory=dict)
     _turn_starts: tuple = field(init=False, repr=False, compare=False)
     _forms_by_first: dict = field(init=False, repr=False, compare=False)
-    _typed_requirements: dict = field(init=False, repr=False, compare=False)
+    _turn_requirements: dict = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
-        """从已验证的角色与条件词形重建筛选布局的起点索引。"""
+        """从图内的角色和词形派生布局起点、字段位置和必要字段。"""
         object.__setattr__(self, "_turn_starts", index_turn_starts(self.turns, self.forms))
         indexed = defaultdict(list)
         for (domain, field_id), group in self.forms.items():
@@ -177,26 +177,22 @@ class TrainedSelectionGraph:
                 for word in form.starts():
                     indexed[domain, field_id, word[0]].append(form)
         object.__setattr__(self, "_forms_by_first", dict(indexed))
-        typed = {scope for scope, group in self.forms.items() if group and isinstance(group[0], TypedConditionForm)}
-        requirements = {}
-        for domain, _, parts, identity in self.turns:
-            needed = {(domain, role) for role, words in parts if not words and (domain, role) in typed}
-            if needed:
-                requirements[identity] = tuple(sorted(needed))
-        object.__setattr__(self, "_typed_requirements", requirements)
+        requirements = {identity: tuple(sorted({role for role, words in parts if not words}))
+                        for _, _, parts, identity in self.turns}
+        object.__setattr__(self, "_turn_requirements", requirements)
 
     def _viable_turns(self, units):
-        """只排除缺必要条件词形的布局，混合布局和原布局继续完整竞争。"""
+        """预查必需字段的完整跨度。续接成员必须至少有一个同字段起始成员。"""
         available = {}
         for turn in starting_turns(self.turns, self._turn_starts, units):
-            for domain, role in self._typed_requirements.get(turn[-1], ()):
+            domain = turn[0]
+            for role in self._turn_requirements[turn[-1]]:
                 scope = domain, role
                 if scope not in available:
                     available[scope] = any(
                         form.matches(units, start)
                         for start, first in enumerate(units)
                         for form in self._forms_by_first.get((domain, role, first), ())
-                        if not form.continuation
                     )
                 if not available[scope]:
                     break
