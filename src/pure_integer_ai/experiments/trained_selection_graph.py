@@ -14,7 +14,9 @@ from pure_integer_ai.cognition.shared.selection_program import (
 )
 from pure_integer_ai.cognition.shared.unicode_representation import validate_unicode_scalars
 from pure_integer_ai.cognition.understanding.query_open_roles import pack_record, unpack_record
-from pure_integer_ai.experiments.trained_selection_turns import SURFACE_ROLES, read_turn
+from pure_integer_ai.experiments.trained_selection_turns import (
+    LEADING_CLAUSE, MAX_LITERAL_WIDTH, SURFACE_ROLES, TRAILING_CLAUSE, read_turn,
+)
 from pure_integer_ai.storage.integer_codec import decode_integer_tuple, encode_integer_tuple
 
 
@@ -111,7 +113,7 @@ class SelectionRule:
             DETAIL: not any((rule.domain, rule.limit, rule.direction, len(slots))) and rule.field > 0,
         }
         if (not valid.get(rule.kind) or len(gaps) != len(slots) + 1 or not any(gaps)
-                or sum(map(len, gaps)) > 96 or any(field < 1 for field in slots)):
+                or sum(map(len, gaps)) > MAX_LITERAL_WIDTH or any(field < 1 for field in slots)):
             raise ValueError("筛选规则的请求义务不完整")
         for gap in gaps:
             if gap:
@@ -156,7 +158,8 @@ class TrainedSelectionGraph:
         exact = ((rule, tuple((gap,) for gap in rule.gaps), ()) for rule in self.rules)
         legacy = ((rule, tuple(_gap_parts(rule.slots, alternatives)), identity, int(bool(identity)))
                   for rule, alternatives, identity in chain(exact, self.composed))
-        turns = ((SelectionRule(FIND, domain, limit, 0, 0, (), ()), parts, identity, 2)
+        turns = ((SelectionRule(FIND, domain, limit, 0, 0, (), ()), parts, identity,
+                  2 + int(parts[0][0] == LEADING_CLAUSE or parts[-1][0] == TRAILING_CLAUSE))
                  for domain, limit, parts, identity in self.turns)
         visits = 0
         matches = {}
@@ -211,7 +214,7 @@ def _bound_rule(rule, units, layout):
             gaps.append(units[cursor:start])
             cursor = end
     gaps.append(units[cursor:])
-    if sum(map(len, gaps)) > 96:
+    if sum(map(len, gaps)) > MAX_LITERAL_WIDTH:
         return None
     return replace(rule, slots=tuple(slots), gaps=tuple(gaps))
 

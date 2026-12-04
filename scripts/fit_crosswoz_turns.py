@@ -6,7 +6,8 @@ from typing import NamedTuple
 
 from pure_integer_ai.experiments.trained_selection_graph import SelectionRule
 from pure_integer_ai.experiments.trained_selection_turns import (
-    CLOSING, CONNECTOR, CONTEXT, DOMAIN_NAME, OPENING, PREFERENCE, QUANTITY, REQUEST_CUE, turn_key,
+    CLOSING, CONNECTOR, CONTEXT, DOMAIN_NAME, MAX_LITERAL_WIDTH, MAX_TURN_PARTS, OPENING, PREFERENCE, QUANTITY,
+    REQUEST_CUE, turn_key,
 )
 
 
@@ -96,31 +97,40 @@ def _member_scopes(parts):
 
 
 def learn_turns(aligned, learned_forms, areas, support):
-    """保留有重复整轮布局，并从同域同邻接位置借用已支持词形。"""
+    """从条件对齐提取角色观察，归纳有独立证据的整轮布局。"""
     courses = {(info[0], limit, position): _course(area, limit, position)
                for area, info in areas.items() for limit in (1, 3) for position in range(3)}
-    layouts, words, observations = defaultdict(set), defaultdict(lambda: defaultdict(set)), []
+    observations = []
     for dialogue, turn, key, spans in aligned:
         if not all(form in learned_forms for _, _, form, _ in spans):
             continue
         rule = SelectionRule.from_key(key)
         parts = _parts(rule, courses, spans)
-        if not parts or len(parts) > 24:
-            continue
+        if parts and len(parts) <= MAX_TURN_PARTS:
+            observations.append((dialogue, turn, rule.domain, rule.limit, parts))
+    layouts = {turn_key(domain, limit, choices): (count, witnesses)
+               for domain, limit, choices, count, witnesses in supported_layouts(observations, support)}
+    return TurnLearning(layouts, tuple(observations))
+
+
+def supported_layouts(observations, support):
+    """在同域与义务下统计布局和各邻接位置的独立会话。"""
+    layouts = defaultdict(set)
+    words = defaultdict(lambda: defaultdict(set))
+    for dialogue, _, domain, limit, parts in observations:
         shape = tuple(part[0] for part in parts)
         scopes = _member_scopes(parts)
-        group = rule.domain, rule.limit, shape
-        observations.append((dialogue, turn, rule.domain, rule.limit, parts))
-        layouts[group].add(dialogue)
+        layouts[domain, limit, shape].add(dialogue)
         for scope, (*_, word) in zip(scopes, parts, strict=True):
-            words[rule.domain, rule.limit, scope][word].add(dialogue)
-    result = {}
+            if word:
+                words[domain, limit, scope][word].add(dialogue)
     for (domain, limit, shape), members in sorted(layouts.items()):
         if len(members) < support:
             continue
+        fields = sum(role < OPENING for role in shape)
         ordinal, scaffold = 0, []
         for role in shape:
-            position = 2 if ordinal == sum(item < OPENING for item in shape) else min(ordinal, 1)
+            position = 2 if ordinal == fields else min(ordinal, 1)
             scaffold.append((role, position, 0, 0, ()))
             ordinal += int(role < OPENING)
         choices, witnesses = [], []
@@ -130,11 +140,11 @@ def learn_turns(aligned, learned_forms, areas, support):
             if role < OPENING:
                 choices.append((role, ()))
                 continue
-            approved = tuple(sorted(word for word, dialogs in local.items() if word and len(dialogs) >= support))
+            approved = tuple(sorted(word for word, dialogs in local.items() if len(dialogs) >= support))
             if not approved:
                 break
             choices.append((role, approved))
             witnesses.extend((index, word, len(local[word])) for word in approved)
-        if len(choices) == len(shape) and sum(max(map(len, group), default=0) for _, group in choices) <= 96:
-            result[turn_key(domain, limit, choices)] = (len(members), tuple(witnesses))
-    return TurnLearning(result, tuple(observations))
+        if (len(choices) == len(shape)
+                and sum(max(map(len, group), default=0) for _, group in choices) <= MAX_LITERAL_WIDTH):
+            yield domain, limit, tuple(choices), len(members), tuple(witnesses)

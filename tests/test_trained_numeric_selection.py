@@ -3,6 +3,8 @@
 from functools import partial
 from types import SimpleNamespace
 
+import pytest
+
 from pure_integer_ai.cognition.shared.query_state import ROOT_EMPTY, SPACE_MEMORY, EvidenceEntry, QueryRoot, QueryState
 
 from pure_integer_ai.cognition.shared.selection_program import (
@@ -20,7 +22,7 @@ from pure_integer_ai.experiments.trained_selection_runtime import (
     _calculate, _read_input, build_selection, previous_selection, selection_hypothesis,
 )
 from pure_integer_ai.experiments.trained_selection_turns import (
-    CLOSING, CONNECTOR, DOMAIN_NAME, OPENING, REQUEST_CUE, read_turn, turn_key,
+    CLOSING, CONNECTOR, DOMAIN_NAME, LEADING_CLAUSE, OPENING, REQUEST_CUE, TRAILING_CLAUSE, read_turn, turn_key,
 )
 
 
@@ -105,6 +107,29 @@ def test_turn_members_preserve_postposed_request_and_disagree_with_conflicting_l
     legacy = SelectionRule(FIND, 1, 2, 0, 0, request.rule.slots, request.rule.gaps)
     conflict = TrainedSelectionGraph((), forms, (legacy,), {}, {}, postings, {}, turns=(turn,))
     assert conflict.match(raw) is None
+
+
+def test_learned_outer_clauses_cover_text_without_changing_the_request():
+    forms = {(1, 1): (ConditionForm(1, 1, LE, _units("票价"), (), _units("元以下")),)}
+    postings = {(1, 1): ((1000, 1),)}
+    prefix = LEADING_CLAUSE, ((), _units("您好，"))
+    suffix = TRAILING_CLAUSE, ((), _units("，谢谢。"))
+    body = ((REQUEST_CUE, (_units("请推荐一个"),)), (1, ()), (DOMAIN_NAME, (_units("的景点"),)))
+    turn = read_turn(turn_key(1, 1, (prefix, *body, suffix)), forms, postings)
+    graph = TrainedSelectionGraph((), forms, (), {}, {}, postings, {}, turns=(turn,))
+    plain = "请推荐一个票价10元以下的景点"
+    for raw in (plain, "您好，" + plain, plain + "，谢谢。", "您好，" + plain + "，谢谢。"):
+        request = graph.match(_units(raw))
+        assert request.conditions == (Condition(1, LE, 1000),)
+        assert request.layout[0][1] == 0 and request.layout[-1][2] == len(raw)
+        assert all(left[2] == right[1] for left, right in zip(request.layout, request.layout[1:]))
+        assert all(start < end for _, start, end in request.layout)
+    assert graph.match(_units("您好，" + "据说" + plain)) is None
+    assert graph.match(_units("您好，票价10元以下的景点，谢谢。")) is None
+    with pytest.raises(ValueError, match="成员词形"):
+        read_turn(turn_key(1, 1, (*body, prefix, suffix)), forms, postings)
+    with pytest.raises(ValueError, match="成员词形"):
+        read_turn(turn_key(1, 1, ((REQUEST_CUE, ((), _units("请推荐一个"))), *body[1:])), forms, postings)
 
 
 def test_delivery_reopens_same_task_with_original_user_evidence(tmp_path):
