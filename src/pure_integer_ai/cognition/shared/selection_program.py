@@ -1,4 +1,4 @@
-"""用定点属性事实执行条件交集、条件替换与有序投影。"""
+"""用有类型的整数属性执行条件交集、条件替换与有序投影。"""
 
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, replace
@@ -6,10 +6,12 @@ from dataclasses import dataclass, replace
 
 FIND, REVISE, ORDER, DETAIL = range(1, 5)
 EQ, LE, GE, BETWEEN, LT, GT, NE = range(1, 8)
+CATEGORY, MEMBER_OF, DURATION_IS = range(8, 11)
 ASCENDING, DESCENDING = 1, 2
 SCALE = 100
 MAX_VALUE = 1_000_000_000
 MAX_RESULTS = 8
+MAX_CONDITIONS = 4
 
 
 def fixed_spans(units, start):
@@ -44,7 +46,7 @@ def fixed_units(value):
 
 @dataclass(frozen=True, slots=True)
 class Condition:
-    """属性坐标、比较原语及闭区间端点。"""
+    """属性坐标、比较原语以及数值端点或分型值身份。"""
 
     field: int
     operation: int
@@ -52,8 +54,9 @@ class Condition:
     upper: int = 0
 
     def __post_init__(self):
-        if (self.field < 1 or self.operation not in range(EQ, NE + 1)
+        if (self.field < 1 or self.operation not in range(EQ, DURATION_IS + 1)
                 or not 0 <= self.lower <= MAX_VALUE or not 0 <= self.upper <= MAX_VALUE
+                or (self.operation >= CATEGORY and not self.lower)
                 or (self.upper < self.lower if self.operation == BETWEEN else self.upper != 0)):
             raise ValueError("属性条件超出规范")
 
@@ -66,7 +69,7 @@ class Condition:
         left = bisect_left(rows, (self.lower, 0))
         right = bisect_right(rows, (self.lower + 1, 0))
         match self.operation:
-            case 1:
+            case 1 | 8 | 9 | 10:
                 return rows[left:right]
             case 2:
                 return rows[:right]
@@ -91,13 +94,17 @@ class Selection:
     conditions: tuple[Condition, ...]
 
     def __post_init__(self):
-        fields = {item.field for item in self.conditions}
-        if self.domain < 1 or not 1 <= self.limit <= MAX_RESULTS or not 1 <= len(fields) <= 3:
-            raise ValueError("数值筛选缺域、界限或条件")
+        if (self.domain < 1 or not 1 <= self.limit <= MAX_RESULTS
+                or not 1 <= len(self.conditions) <= MAX_CONDITIONS):
+            raise ValueError("筛选缺域、界限或条件")
 
     def revise(self, condition):
         """在原位置替换一个已存在的属性，保存其它约束和顺序。"""
-        if not any(item.field == condition.field for item in self.conditions):
+        matches = tuple(item for item in self.conditions if item.field == condition.field)
+        if len(matches) != 1:
+            return None
+        old = matches[0]
+        if max(old.operation, condition.operation) >= CATEGORY and old.operation != condition.operation:
             return None
         return replace(self, conditions=tuple(
             condition if item.field == condition.field else item for item in self.conditions))

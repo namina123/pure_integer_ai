@@ -4,6 +4,7 @@ from collections import defaultdict
 from itertools import product
 
 from fit_crosswoz_fragments import _scopes
+from pure_integer_ai.cognition.shared.selection_program import MAX_CONDITIONS
 from pure_integer_ai.experiments.trained_selection_turns import (
     DOMAIN_NAME, MAX_LITERAL_WIDTH, MAX_PART_WIDTH, MAX_TURN_PARTS, OPENING, QUANTITY, REQUEST_CUE, turn_key,
 )
@@ -13,7 +14,7 @@ def _valid_skeleton(skeleton):
     """交付所需的请求和域各出现一次，字段保持原身份和顺序。"""
     fields = tuple(role for role in skeleton if role < OPENING)
     return (skeleton.count(REQUEST_CUE) == skeleton.count(DOMAIN_NAME) == 1
-            and skeleton.count(QUANTITY) <= 1 and 1 <= len(fields) <= 3 and len(set(fields)) == len(fields))
+            and skeleton.count(QUANTITY) <= 1 and 1 <= len(fields) <= MAX_CONDITIONS)
 
 
 def _join(skeleton, gaps):

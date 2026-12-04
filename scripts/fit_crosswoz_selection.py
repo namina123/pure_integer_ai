@@ -20,7 +20,8 @@ from pure_integer_ai.experiments.trained_graph_release import (
     TRAINED_GRAPH_RELEASE_DIGEST, TRAINED_GRAPH_RELEASE_MANIFEST, _canonical_json, load_trained_graph_release,
 )
 from pure_integer_ai.experiments.trained_selection_graph import (
-    DETAIL_INTRO, DETAIL_PARTIAL, EMPTY, ENTITY, FACT, INTRO, LINKS, PRESENTATION, SEPARATOR,
+    DETAIL_INTRO, DETAIL_PARTIAL, EMPTY, ENTITY, FACT, INTRO, LINKS, OPTIONAL_TABLES, PRESENTATION,
+    REQUIRED_TABLES, SEPARATOR,
     ConditionForm, SelectionRule, read_selection_graph, selection_graph_identity,
 )
 from pure_integer_ai.storage.integer_codec import encode_integer_tuple
@@ -130,12 +131,14 @@ def course_forms(*, linked=False):
                         yield ConditionForm(domain, field, operation, (), (), units(unit + suffix))
 
 
-def align(domains, raw, domain, conditions):
+def align(domains, raw, domain, conditions, extra=()):
     """寻找有标注条件的完整原序跨度，竞争且不可统一的定位拒绝采用。"""
     values = units(raw)
     if len(values) > 180 or any(marker in raw for marker in DOMAIN_SCOPE):
         return None
     groups = defaultdict(list)
+    for span in extra:
+        groups[span[3]].append(span)
     for start, first in enumerate(values):
         for form in domains.get((domain, first), ()):
             for end, condition in form.matches(values, start):
@@ -310,17 +313,16 @@ def write_graph(path, provenance, forms, rules, entities, facts, links, turns=()
                         for slot, (field, _) in DIRECTORY_FIELDS.items()})
         present[DETAIL_PARTIAL,] = "（部分条目）"
     words = tuple(pack_record(PRESENTATION, address, units(text)) for address, text in present.items())
-    tables = ("form", "rule", "entity", "fact", "presentation")
-    parts = (forms, rules, entities, facts, words)
-    if links:
-        tables, parts = (*tables, "links"), (*parts, links)
-    if turns:
-        tables, parts = (*tables, "turns"), (*parts, turns)
-    if directory:
-        tables, parts = (*tables, "directory"), (*parts, directory)
-    if details:
-        tables, parts = (*tables, "detail_turn"), (*parts, details)
-    rows = tuple(tuple(sorted(keys)) for keys in parts)
+    records = dict(zip(REQUIRED_TABLES, (forms, rules, entities, facts, words), strict=True))
+    records.update((name, keys) for name, keys in (
+        ("links", links), ("turns", turns), ("directory", directory), ("detail_turn", details)) if keys)
+    write_graph_records(path, provenance, records)
+
+
+def write_graph_records(path, provenance, records):
+    """按规范表次序写整数本体，再由现役读取器独立复核。"""
+    tables = (*REQUIRED_TABLES, *(table for table in OPTIONAL_TABLES if table in records))
+    rows = tuple(tuple(sorted(records[table])) for table in tables)
     key = selection_graph_identity(provenance, rows)
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("CREATE TABLE owner(provenance BLOB NOT NULL, identity BLOB NOT NULL) STRICT")
@@ -333,10 +335,38 @@ def write_graph(path, provenance, forms, rules, entities, facts, links, turns=()
         raise ValueError("整数图训练和冷读身份不同")
 
 
+def write_candidate_manifest(run, parent, source_id, relative):
+    """登记新图和来源清单，其它训练后组件从只读父模型复用。"""
+    base = load_trained_graph_release(parent, require_k_drive=True, verify_payload_hashes=False)
+    target = run / "candidate"
+    source_name = base.manifest["entry"]["source_manifest"]
+    merged = _canonical_json({"format": "LOCAL_DEVELOPMENT_MODEL_IDENTITY_V1",
+                              "inherited": json.loads((parent / source_name).read_bytes()), "selection": source_id})
+    (target / source_name).write_bytes(merged)
+    files = []
+    for row in base.manifest["files"]:
+        name = row["path"]
+        if name not in (source_name, relative):
+            path = target / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            os.link(parent / name, path)
+            files.append(row)
+    for name in (relative, source_name):
+        file = target / name
+        files.append({"path": name, "size_bytes": file.stat().st_size, "sha256": digest(file)})
+    raw = _canonical_json(dict(base.manifest, release_id="conditional-dialogue",
+                               files=sorted(files, key=lambda row: row["path"]),
+                               entry=dict(base.manifest["entry"], selection_graph=relative)))
+    identity = sha256(raw).hexdigest()
+    (target / TRAINED_GRAPH_RELEASE_DIGEST).write_bytes(identity.encode("ascii") + b"\n")
+    (target / TRAINED_GRAPH_RELEASE_MANIFEST).write_bytes(raw)
+    load_trained_graph_release(target, require_k_drive=True, verify_payload_hashes=False)
+    return identity
+
+
 def _candidate(run, parent, source, aligned, learned_forms, learned_rules, stats, links, *,
                linked, turns=None, clauses=None, detail_training=None, fragments=None, compositions=None):
     """复用只读父组件，将新条件图和来源身份登记到候选清单。"""
-    base = load_trained_graph_release(parent, require_k_drive=True, verify_payload_hashes=False)
     target = run / "candidate"
     relative = "model/selection.sqlite3"
     graph_path = target / relative
@@ -394,27 +424,7 @@ def _candidate(run, parent, source, aligned, learned_forms, learned_rules, stats
     write_graph(graph_path, provenance, learned_forms | teachers, learned_rules | teacher_rules,
                 entities, facts, links, layouts | fragment_layouts | composition_layouts,
                 directory=directory, details=details)
-    source_name = base.manifest["entry"]["source_manifest"]
-    merged = _canonical_json({"format": "LOCAL_DEVELOPMENT_MODEL_IDENTITY_V1",
-                              "inherited": json.loads((parent / source_name).read_bytes()), "selection": source_id})
-    (target / source_name).write_bytes(merged)
-    files = []
-    for row in base.manifest["files"]:
-        name = row["path"]
-        if name not in (source_name, relative):
-            path = target / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            os.link(parent / name, path)
-            files.append(row)
-    for name in (relative, source_name):
-        file = target / name
-        files.append({"path": name, "size_bytes": file.stat().st_size, "sha256": digest(file)})
-    raw = _canonical_json(dict(base.manifest, release_id="conditional-dialogue",
-                               files=sorted(files, key=lambda row: row["path"]),
-                               entry=dict(base.manifest["entry"], selection_graph=relative)))
-    (target / TRAINED_GRAPH_RELEASE_DIGEST).write_bytes(sha256(raw).hexdigest().encode("ascii") + b"\n")
-    (target / TRAINED_GRAPH_RELEASE_MANIFEST).write_bytes(raw)
-    load_trained_graph_release(target, require_k_drive=True, verify_payload_hashes=False)
+    identity = write_candidate_manifest(run, parent, source_id, relative)
     with closing(sqlite3.connect(run / "learning.sqlite3")) as db, db:
         db.executescript("CREATE TABLE source(key TEXT PRIMARY KEY,value TEXT NOT NULL) STRICT;"
                          "CREATE TABLE stat(key TEXT PRIMARY KEY,value INTEGER NOT NULL) STRICT;"
@@ -444,7 +454,7 @@ def _candidate(run, parent, source, aligned, learned_forms, learned_rules, stats
             db.executemany("INSERT INTO clause_observation VALUES(?,?,?,?,?,?)", clauses.observations)
         if detail_learning is not None:
             write_detail_evidence(db, detail_learning)
-    print(dict(stats), len(entities), len(facts), sha256(raw).hexdigest(), flush=True)
+    print(dict(stats), len(entities), len(facts), identity, flush=True)
 
 
 def _write_turn_evidence(db, observations, layouts, *, prefix="turn"):

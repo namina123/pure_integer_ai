@@ -15,7 +15,7 @@ from pure_integer_ai.cognition.shared.response_plan import (
     ResponsePlan, ResponseRealization, ResponseSlot, response_act_identity,
 )
 from pure_integer_ai.cognition.shared.selection_program import (
-    DETAIL, FIND, ORDER, REVISE, Condition, Selection, fixed_units, intersect_conditions, order_entities,
+    CATEGORY, DETAIL, FIND, ORDER, REVISE, Condition, Selection, fixed_units, intersect_conditions, order_entities,
 )
 from pure_integer_ai.cognition.understanding.memory_intake import HypothesisIntakeDraft
 from pure_integer_ai.cognition.understanding.query_input_structure import STRUCTURE_CLOSED
@@ -196,12 +196,19 @@ def _calculate(graph, request, prior, budget):
         if address not in graph.facts:
             return None
         reads = 1
-    fields = (rule.field,) if rule.kind == DETAIL else tuple(dict.fromkeys(
-        (*(item.field for item in selection.conditions), *((rule.field,) if rule.kind == ORDER else ()))))
-    reads += len(entities) * (len(fields) + 1)
+    if rule.kind == DETAIL:
+        coordinates = ((rule.field, 0),)
+    else:
+        coordinates = tuple((item.field, item.lower if item.operation >= CATEGORY else 0)
+                            for item in selection.conditions)
+        if rule.kind == ORDER:
+            coordinates += ((rule.field, 0),)
+        coordinates = tuple(dict.fromkeys(coordinates))
+    reads += len(entities) * (len(coordinates) + 1)
     if reads > budget:
         return None
-    witnesses = tuple(graph.facts[entity, field][1] for entity in entities for field in fields)
+    witnesses = tuple(graph.typed_witnesses[entity, field, value] if value else graph.facts[entity, field][1]
+                      for entity in entities for field, value in coordinates)
     return selection, entities, witnesses, reads
 
 

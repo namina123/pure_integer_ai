@@ -8,7 +8,7 @@ import pytest
 from pure_integer_ai.cognition.shared.query_state import ROOT_EMPTY, SPACE_MEMORY, EvidenceEntry, QueryRoot, QueryState
 
 from pure_integer_ai.cognition.shared.selection_program import (
-    ASCENDING, BETWEEN, DETAIL, EQ, FIND, GE, LE, ORDER, REVISE, Condition, Selection,
+    ASCENDING, BETWEEN, DETAIL, EQ, FIND, GE, LE, MEMBER_OF, ORDER, REVISE, Condition, Selection,
     fixed_spans, fixed_units, intersect_conditions, order_entities,
 )
 from pure_integer_ai.cognition.understanding.query_open_roles import pack_record
@@ -24,6 +24,9 @@ from pure_integer_ai.experiments.trained_selection_runtime import (
 )
 from pure_integer_ai.experiments.trained_selection_turns import (
     CLOSING, CONNECTOR, DOMAIN_NAME, LEADING_CLAUSE, OPENING, REQUEST_CUE, TRAILING_CLAUSE, read_turn, turn_key,
+)
+from pure_integer_ai.experiments.trained_selection_values import (
+    FACILITIES, TYPED_ALIAS, TYPED_FACT, TYPED_FORM, TYPED_VALUE, read_typed_forms, read_typed_values,
 )
 
 
@@ -157,6 +160,47 @@ def test_turn_start_index_keeps_optional_opening_and_competing_numeric_reads(mon
     ambiguous = TrainedSelectionGraph((), forms, (), {}, {}, postings, {}, turns=(*graph.turns, competing))
     assert ambiguous.match(bare) is None
     assert ambiguous.match(greeted).rule.limit == 1
+
+
+def test_mixed_turn_preserves_membership_order_and_skips_impossible_layouts(monkeypatch):
+    domain, field = 2, FACILITIES
+    source = (5,) * 32
+    entities = {entity: (domain, _units(name)) for entity, name in ((1, "甲"), (2, "乙"))}
+    values = tuple(pack_record(TYPED_VALUE, (index, domain, field, MEMBER_OF), _units(word))
+                   for index, word in ((1, "设施甲"), (2, "设施乙")))
+    rows = tuple(pack_record(TYPED_FACT, (entity, field, member, entity, position), source)
+                 for entity, member, position in ((1, 1, 2), (1, 2, 1), (2, 2, 1)))
+    forms, facts = {}, {(1, 1): (460, pack_record(FACT, (1, 1, 460, 1), source)),
+                        (2, 1): (500, pack_record(FACT, (2, 1, 500, 2), source))}
+    postings = {(domain, 1): ((460, 1), (500, 2))}
+    identities, witnesses, typed_index = read_typed_values(values, rows, entities, postings)
+    postings.update((scope, tuple(sorted(items))) for scope, items in typed_index.items())
+    boundaries = tuple(pack_record(TYPED_FORM, (domain, field, MEMBER_OF, position), _units(prefix), ())
+                       for position, prefix in enumerate(("有", "和")))
+    aliases = tuple(pack_record(TYPED_ALIAS, (index,), _units(word))
+                    for index, word in ((1, "设施甲"), (2, "设施乙")))
+    forms.update(read_typed_forms(boundaries, aliases, identities))
+    forms[domain, 1] = (ConditionForm(domain, 1, GE, _units("评分"), (), _units("分以上")),)
+    head = (REQUEST_CUE, (_units("找"),)), (1, ())
+    hotel = DOMAIN_NAME, (_units("酒店"),)
+    members = (field, ()), (field, ())
+    mixed = read_turn(turn_key(domain, 1, (*head, *members, hotel)), forms, postings)
+    extras = tuple(read_turn(turn_key(domain, 1, (*head, *members, hotel, (CLOSING, ((mark,),)))),
+                             forms, postings) for mark in range(65, 97))
+    plain = read_turn(turn_key(domain, 1, (*head, hotel)), forms, postings)
+    graph = TrainedSelectionGraph(source, forms, (), entities, facts, postings, {},
+                                  turns=(mixed, *extras, plain), typed_witnesses=witnesses)
+    with monkeypatch.context() as limits:
+        limits.setattr(trained_selection_graph, "MAX_VISITS", 8)
+        assert graph.match(_units("找评分4分以上酒店")).conditions == (Condition(1, GE, 400),)
+    raw = _units("找评分4分以上有设施甲和设施乙酒店")
+    request = graph.match(raw)
+    assert tuple(item.field for item in request.conditions) == (1, field, field)
+    result = _calculate(graph, request, None, 20)
+    assert result[1:3] == ((1,), (facts[1, 1][1], *rows[:2]))
+    assert result[0].revise(Condition(field, MEMBER_OF, 1)) is None
+    assert result[0].revise(Condition(1, GE, 480)).conditions[1:] == request.conditions[1:]
+    assert graph.match(_units("找评分4分以上和设施甲有设施乙酒店")) is None
 
 
 def test_delivery_reopens_same_task_with_original_user_evidence(tmp_path):

@@ -3,7 +3,7 @@
 from collections import defaultdict
 from hashlib import sha256
 
-from pure_integer_ai.cognition.shared.selection_program import MAX_RESULTS
+from pure_integer_ai.cognition.shared.selection_program import MAX_CONDITIONS, MAX_RESULTS
 from pure_integer_ai.cognition.shared.unicode_representation import validate_unicode_scalars
 from pure_integer_ai.cognition.understanding.query_open_roles import pack_record, unpack_record
 from pure_integer_ai.storage.integer_codec import encode_integer_tuple
@@ -26,7 +26,7 @@ def index_turn_starts(turns, forms):
         for role, words in parts:
             if not words:
                 for form in forms[domain, role]:
-                    starts.update((form.prefix,) if form.prefix else ((digit,) for digit in range(48, 58)))
+                    starts.update(form.starts())
                 break
             starts.update(word for word in words if word)
             if () not in words:
@@ -45,7 +45,7 @@ def starting_turns(turns, index, units):
 
 
 def turn_key(domain, limit, parts):
-    """为每段显式保存角色及字面候选，空候选组的角色是数值字段。"""
+    """为每段显式保存角色及字面候选，空候选组的角色是条件字段。"""
     return pack_record(TURN, (domain, limit), *(pack_record(MEMBER, (role,), *words) for role, words in parts))
 
 
@@ -70,7 +70,8 @@ def read_turn(key, forms, postings):
             raise ValueError("筛选话轮条件字段不可用")
         parts.append((role, tuple(choices)))
     roles = {role for role, choices in parts if choices}
-    if (domain < 1 or not 1 <= limit <= MAX_RESULTS or not 1 <= sum(not words for _, words in parts) <= 3
+    if (domain < 1 or not 1 <= limit <= MAX_RESULTS
+            or not 1 <= sum(not words for _, words in parts) <= MAX_CONDITIONS
             or not {DOMAIN_NAME, REQUEST_CUE} <= roles or len(parts) > MAX_TURN_PARTS
             or sum(max(map(len, words), default=0) for _, words in parts) > MAX_LITERAL_WIDTH):
         raise ValueError("筛选话轮缺少完整义务或超出结构宽度")

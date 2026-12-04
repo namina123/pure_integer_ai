@@ -1,4 +1,4 @@
-"""挂载数值属性、条件问式和输出词形的整数图。"""
+"""挂载有类型的属性、条件问式和输出词形的整数图。"""
 
 from collections import defaultdict
 from contextlib import closing
@@ -9,8 +9,8 @@ from pathlib import Path
 import sqlite3
 
 from pure_integer_ai.cognition.shared.selection_program import (
-    ASCENDING, BETWEEN, DESCENDING, DETAIL, EQ, FIND, MAX_RESULTS, MAX_VALUE, NE, ORDER, REVISE,
-    Condition, fixed_spans,
+    ASCENDING, BETWEEN, DESCENDING, DETAIL, EQ, FIND,
+    MAX_CONDITIONS, MAX_RESULTS, MAX_VALUE, NE, ORDER, REVISE, Condition, fixed_spans,
 )
 from pure_integer_ai.cognition.shared.unicode_representation import validate_unicode_scalars
 from pure_integer_ai.cognition.understanding.query_open_roles import pack_record, unpack_record
@@ -18,11 +18,15 @@ from pure_integer_ai.experiments.trained_selection_details import index_detail_t
 from pure_integer_ai.experiments.trained_selection_turns import (
     LEADING_CLAUSE, MAX_LITERAL_WIDTH, SURFACE_ROLES, TRAILING_CLAUSE, index_turn_starts, read_turn, starting_turns,
 )
+from pure_integer_ai.experiments.trained_selection_values import TypedConditionForm, read_typed_forms, read_typed_values
 from pure_integer_ai.storage.integer_codec import decode_integer_tuple, encode_integer_tuple
 
 
 GRAPH, FORM, RULE, REQUEST, LAYOUT, ENTITY, FACT, PRESENTATION = range(93400, 93408)
 LINKS = 93412
+REQUIRED_TABLES = ("form", "rule", "entity", "fact", "presentation")
+OPTIONAL_TABLES = ("links", "turns", "directory", "detail_turn",
+                   "typed_value", "typed_fact", "typed_form", "typed_alias")
 MAX_INPUT = 256
 MAX_VISITS = 4096
 INTRO, SEPARATOR, EMPTY, DETAIL_INTRO, DETAIL_PARTIAL = range(1, 6)
@@ -53,14 +57,20 @@ class ConditionForm:
         if (form.domain < 0 or form.field < 1 or form.operation not in range(EQ, NE + 1)
                 or not (prefix or suffix) or any(len(part) > 20 for part in (prefix, join, suffix))
                 or bool(join) != (form.operation == BETWEEN)
-                or (constant and (len(constant) != 1 or not prefix or join or suffix or constant[0] > MAX_VALUE))):
+                or (constant and (len(constant) != 1 or not prefix or join or suffix))):
             raise ValueError("条件词形不完整")
+        if constant:
+            Condition(form.field, form.operation, constant[0])
         for part in (prefix, join, suffix):
             if part:
                 validate_unicode_scalars(part)
         return form
 
-    def matches(self, units, start):
+    def starts(self):
+        """返回完整字面前缀或允许的定点数起点。"""
+        return (self.prefix,) if self.prefix else tuple((digit,) for digit in range(48, 58))
+
+    def matches(self, units, start, previous=None):
         """只消费该位置的有序成员、数值及其完整量纲。"""
         cursor = start + len(self.prefix)
         if units[start:cursor] != self.prefix:
@@ -107,7 +117,7 @@ class SelectionRule:
         rule = cls(*header, slots, tuple(gaps))
         valid = {
             FIND: rule.domain > 0 and 1 <= rule.limit <= MAX_RESULTS and not rule.field and not rule.direction
-                  and 1 <= len(slots) <= 3,
+                  and 1 <= len(slots) <= MAX_CONDITIONS,
             REVISE: not any((rule.domain, rule.limit, rule.field, rule.direction)) and len(slots) == 1,
             ORDER: not any((rule.domain, rule.limit, len(slots))) and rule.field > 0
                    and rule.direction in (ASCENDING, DESCENDING),
@@ -153,11 +163,45 @@ class TrainedSelectionGraph:
     turns: tuple = ()
     directory: dict = field(default_factory=dict)
     detail_turns: dict = field(default_factory=dict)
+    typed_witnesses: dict = field(default_factory=dict)
     _turn_starts: tuple = field(init=False, repr=False, compare=False)
+    _forms_by_first: dict = field(init=False, repr=False, compare=False)
+    _typed_requirements: dict = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
         """从已验证的角色与条件词形重建筛选布局的起点索引。"""
         object.__setattr__(self, "_turn_starts", index_turn_starts(self.turns, self.forms))
+        indexed = defaultdict(list)
+        for (domain, field_id), group in self.forms.items():
+            for form in group:
+                for word in form.starts():
+                    indexed[domain, field_id, word[0]].append(form)
+        object.__setattr__(self, "_forms_by_first", dict(indexed))
+        typed = {scope for scope, group in self.forms.items() if group and isinstance(group[0], TypedConditionForm)}
+        requirements = {}
+        for domain, _, parts, identity in self.turns:
+            needed = {(domain, role) for role, words in parts if not words and (domain, role) in typed}
+            if needed:
+                requirements[identity] = tuple(sorted(needed))
+        object.__setattr__(self, "_typed_requirements", requirements)
+
+    def _viable_turns(self, units):
+        """只排除缺必要条件词形的布局，混合布局和原布局继续完整竞争。"""
+        available = {}
+        for turn in starting_turns(self.turns, self._turn_starts, units):
+            for domain, role in self._typed_requirements.get(turn[-1], ()):
+                scope = domain, role
+                if scope not in available:
+                    available[scope] = any(
+                        form.matches(units, start)
+                        for start, first in enumerate(units)
+                        for form in self._forms_by_first.get((domain, role, first), ())
+                        if not form.continuation
+                    )
+                if not available[scope]:
+                    break
+            else:
+                yield turn
 
     def match(self, units):
         """按完整有序跨度匹配，语义不同的候选竞争时维持未决。"""
@@ -168,7 +212,7 @@ class TrainedSelectionGraph:
                   for rule, alternatives, identity in chain(exact, self.composed))
         turns = ((SelectionRule(FIND, domain, limit, 0, 0, (), ()), parts, identity,
                   2 + int(parts[0][0] == LEADING_CLAUSE or parts[-1][0] == TRAILING_CLAUSE))
-                 for domain, limit, parts, identity in starting_turns(self.turns, self._turn_starts, units))
+                 for domain, limit, parts, identity in self._viable_turns(units))
         details = ((SelectionRule(DETAIL, domain, 0, detail_field, 0, (), ()), parts, identity, 1)
                    for domain, detail_field, parts, identity in self.detail_turns.get(units[0], ()))
         visits = 0
@@ -200,10 +244,11 @@ class TrainedSelectionGraph:
                         if units[start:end] == word:
                             spans = (*layout, (role, start, end)) if word else layout
                             stack.append((index + 1, end, conditions, spans))
-                else:
-                    for form in self.forms[rule.domain, role]:
+                elif start < len(units):
+                    previous = conditions[-1] if conditions and layout[-1][0] == conditions[-1].field else None
+                    for form in self._forms_by_first.get((rule.domain, role, units[start]), ()):
                         stack.extend((index + 1, end, (*conditions, condition), (*layout, (role, start, end)))
-                                     for end, condition in form.matches(units, start))
+                                     for end, condition in form.matches(units, start, previous))
         return next(iter(matches.values()))[1] if len(matches) == 1 else None
 
 
@@ -253,41 +298,52 @@ def selection_graph_identity(provenance, rows):
     return tuple(sha256(encode_integer_tuple(payload)).digest())
 
 
-def read_selection_graph(path):
-    """从模型本体恢复规范对象和索引，复核来源及可查询的字段。"""
+def selection_graph_records(path):
+    """读取已封存的规范整数关系，校验关系表顺序与图身份。"""
     file = Path(path).resolve(strict=True)
     with closing(sqlite3.connect(file.as_uri() + "?mode=ro", uri=True)) as db:
         provenance, identity = (decode_integer_tuple(raw) for raw in db.execute(
             "SELECT provenance,identity FROM owner").fetchone())
-        tables = ("form", "rule", "entity", "fact", "presentation",
-                  *(name for name in ("links", "turns", "directory", "detail_turn")
+        tables = (*REQUIRED_TABLES,
+                  *(name for name in OPTIONAL_TABLES
                   if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (name,)).fetchone()))
         roster = tuple(tuple(sorted(decode_integer_tuple(raw) for raw, in db.execute(f"SELECT key FROM {table}")))
                        for table in tables)
     if identity != selection_graph_identity(provenance, roster):
         raise ValueError("条件图内容与身份不符")
+    return provenance, identity, dict(zip(tables, roster, strict=True))
+
+
+def read_selection_graph(path):
+    """从模型本体恢复规范对象和索引，复核来源及可查询的字段。"""
+    provenance, identity, records = selection_graph_records(path)
     forms = defaultdict(list)
-    for key in roster[0]:
+    for key in records["form"]:
         form = ConditionForm.from_key(key)
         forms[form.domain, form.field].append(form)
-    rules = tuple(SelectionRule.from_key(key) for key in roster[1])
-    optional = dict(zip(tables[5:], roster[5:], strict=True))
-    composed = tuple(rule_with_links(key) for key in optional.get("links", ()))
+    rules = tuple(SelectionRule.from_key(key) for key in records["rule"])
+    composed = tuple(rule_with_links(key) for key in records.get("links", ()))
     entities, facts, postings, presentation = {}, {}, defaultdict(list), {}
-    for row in roster[2]:
+    for row in records["entity"]:
         (entity, domain), name = unpack_record(row, ENTITY)
         validate_unicode_scalars(name)
         if min(entity, domain, len(name)) < 1 or entity in entities:
             raise ValueError("实体身份或词形重复")
         entities[entity] = (domain, name)
-    for row in roster[3]:
+    for row in records["fact"]:
         (entity, field, value, line), source = unpack_record(row, FACT)
         if (entity not in entities or min(field, line) < 1 or value > MAX_VALUE
                 or len(source) != 32 or any(byte > 255 for byte in source) or (entity, field) in facts):
             raise ValueError("数值属性关系缺少唯一对象或来源")
         facts[entity, field] = (value, row)
         postings[entities[entity][0], field].append((value, entity))
-    for row in roster[4]:
+    typed_values, typed_witnesses, typed_postings = read_typed_values(
+        records.get("typed_value", ()), records.get("typed_fact", ()), entities, postings)
+    if forms.keys() & typed_postings.keys():
+        raise ValueError("同一字段同时使用数值与类型值")
+    forms.update(read_typed_forms(records.get("typed_form", ()), records.get("typed_alias", ()), typed_values))
+    postings.update(typed_postings)
+    for row in records["presentation"]:
         address, units = unpack_record(row, PRESENTATION)
         validate_unicode_scalars(units)
         if not units or address in presentation:
@@ -299,9 +355,9 @@ def read_selection_graph(path):
     ) or not {(INTRO,), (SEPARATOR,), (EMPTY,), (DETAIL_INTRO,)} <= presentation.keys()
             or any((rule.field, DETAIL) not in presentation for rule in rules if rule.kind == DETAIL)):
         raise ValueError("条件图缺少必需的词形、事实或规则")
-    turns = tuple(read_turn(key, forms, postings) for key in optional.get("turns", ()))
+    turns = tuple(read_turn(key, forms, postings) for key in records.get("turns", ()))
     directory = {}
-    for key in optional.get("directory", ()):
+    for key in records.get("directory", ()):
         address, value = read_directory_value(key, entities)
         if address in directory or address in facts:
             raise ValueError("目录属性缺少唯一值")
@@ -311,7 +367,7 @@ def read_selection_graph(path):
         raise ValueError("目录属性缺少输出词形")
     available = {(entities[entity][0], detail_field) for entity, detail_field in chain(facts, directory)}
     available.update((0, detail_field) for _, detail_field in tuple(available))
-    detail_turns = index_detail_turns(optional.get("detail_turn", ()), available)
+    detail_turns = index_detail_turns(records.get("detail_turn", ()), available)
     return TrainedSelectionGraph(identity, dict(forms), rules, entities, facts,
                                  {key: tuple(sorted(rows)) for key, rows in postings.items()},
-                                 presentation, composed, turns, directory, detail_turns)
+                                 presentation, composed, turns, directory, detail_turns, typed_witnesses)
