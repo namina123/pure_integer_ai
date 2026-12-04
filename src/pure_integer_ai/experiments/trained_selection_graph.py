@@ -16,7 +16,7 @@ from pure_integer_ai.cognition.shared.unicode_representation import validate_uni
 from pure_integer_ai.cognition.understanding.query_open_roles import pack_record, unpack_record
 from pure_integer_ai.experiments.trained_selection_details import index_detail_turns, read_directory_value
 from pure_integer_ai.experiments.trained_selection_turns import (
-    LEADING_CLAUSE, MAX_LITERAL_WIDTH, SURFACE_ROLES, TRAILING_CLAUSE, read_turn,
+    LEADING_CLAUSE, MAX_LITERAL_WIDTH, SURFACE_ROLES, TRAILING_CLAUSE, index_turn_starts, read_turn, starting_turns,
 )
 from pure_integer_ai.storage.integer_codec import decode_integer_tuple, encode_integer_tuple
 
@@ -153,6 +153,11 @@ class TrainedSelectionGraph:
     turns: tuple = ()
     directory: dict = field(default_factory=dict)
     detail_turns: dict = field(default_factory=dict)
+    _turn_starts: tuple = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self):
+        """从已验证的角色与条件词形重建筛选布局的起点索引。"""
+        object.__setattr__(self, "_turn_starts", index_turn_starts(self.turns, self.forms))
 
     def match(self, units):
         """按完整有序跨度匹配，语义不同的候选竞争时维持未决。"""
@@ -163,7 +168,7 @@ class TrainedSelectionGraph:
                   for rule, alternatives, identity in chain(exact, self.composed))
         turns = ((SelectionRule(FIND, domain, limit, 0, 0, (), ()), parts, identity,
                   2 + int(parts[0][0] == LEADING_CLAUSE or parts[-1][0] == TRAILING_CLAUSE))
-                 for domain, limit, parts, identity in self.turns)
+                 for domain, limit, parts, identity in starting_turns(self.turns, self._turn_starts, units))
         details = ((SelectionRule(DETAIL, domain, 0, detail_field, 0, (), ()), parts, identity, 1)
                    for domain, detail_field, parts, identity in self.detail_turns.get(units[0], ()))
         visits = 0

@@ -13,6 +13,7 @@ from pure_integer_ai.cognition.shared.selection_program import (
 )
 from pure_integer_ai.cognition.understanding.query_open_roles import pack_record
 from pure_integer_ai.cognition.understanding.query_input_structure import TrainedInputStructureProjector
+from pure_integer_ai.experiments import trained_selection_graph
 from pure_integer_ai.experiments.trained_dialogue_memory_graph import TrainedDialogueMemoryGraph
 from pure_integer_ai.experiments.trained_response_delivery import record_generic_response_delivery
 from pure_integer_ai.experiments.trained_selection_graph import (
@@ -130,6 +131,32 @@ def test_learned_outer_clauses_cover_text_without_changing_the_request():
         read_turn(turn_key(1, 1, (*body, prefix, suffix)), forms, postings)
     with pytest.raises(ValueError, match="成员词形"):
         read_turn(turn_key(1, 1, ((REQUEST_CUE, ((), _units("请推荐一个"))), *body[1:])), forms, postings)
+
+
+def test_turn_start_index_keeps_optional_opening_and_competing_numeric_reads(monkeypatch):
+    form = ConditionForm(1, 2, GE, (), (), _units("分以上"))
+    forms, postings = {(1, 2): (form,)}, {(1, 2): ((450, 1),)}
+    core = ((2, ()), (DOMAIN_NAME, (_units("的景点"),)), (REQUEST_CUE, (_units("请推荐"),)))
+    greeting = LEADING_CLAUSE, ((), _units("您好，"))
+    control = OPENING, (_units("再问一下，"),)
+    unrelated = tuple(read_turn(turn_key(1, 1, (control, *core, (CLOSING, ((mark,),)))),
+                                forms, postings) for mark in range(65, 81))
+    supported = read_turn(turn_key(1, 1, (greeting, *core)), forms, postings)
+    graph = TrainedSelectionGraph((), forms, (), {}, {}, postings, {}, turns=(*unrelated, supported))
+    monkeypatch.setattr(trained_selection_graph, "MAX_VISITS", 12)
+
+    bare = _units("4.5分以上的景点请推荐")
+    greeted = greeting[1][1] + bare
+    for raw in (bare, greeted):
+        request = graph.match(raw)
+        assert request.conditions == (Condition(2, GE, 450),)
+        assert request.layout[-1][2] == len(raw)
+    assert graph.match(_units("据说") + bare) is None
+
+    competing = read_turn(turn_key(1, 3, core), forms, postings)
+    ambiguous = TrainedSelectionGraph((), forms, (), {}, {}, postings, {}, turns=(*graph.turns, competing))
+    assert ambiguous.match(bare) is None
+    assert ambiguous.match(greeted).rule.limit == 1
 
 
 def test_delivery_reopens_same_task_with_original_user_evidence(tmp_path):
