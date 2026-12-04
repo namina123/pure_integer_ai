@@ -285,7 +285,7 @@ def topology(source):
     return entities, facts
 
 
-def write_graph(path, provenance, forms, rules, entities, facts, links):
+def write_graph(path, provenance, forms, rules, entities, facts, links, turns=()):
     """写规范整数关系和课程输出成员，不复制来源正文或对话。"""
     present = {(INTRO,): "符合已知条件的有：", (SEPARATOR,): "、", (EMPTY,): "暂未找到已知符合条件的条目。",
                (DETAIL_INTRO,): "已知数值为：", **{(field, DETAIL): unit for field, unit, _ in FIELDS.values()}}
@@ -294,6 +294,8 @@ def write_graph(path, provenance, forms, rules, entities, facts, links):
     parts = (forms, rules, entities, facts, words)
     if links:
         tables, parts = (*tables, "links"), (*parts, links)
+    if turns:
+        tables, parts = (*tables, "turns"), (*parts, turns)
     rows = tuple(tuple(sorted(keys)) for keys in parts)
     key = selection_graph_identity(provenance, rows)
     with closing(sqlite3.connect(path)) as db, db:
@@ -307,7 +309,7 @@ def write_graph(path, provenance, forms, rules, entities, facts, links):
         raise ValueError("整数图训练和冷读身份不同")
 
 
-def _candidate(run, parent, source, aligned, learned_forms, learned_rules, stats, links, *, linked):
+def _candidate(run, parent, source, aligned, learned_forms, learned_rules, stats, links, *, linked, turns=None):
     """复用只读父组件，将新条件图和来源身份登记到候选清单。"""
     base = load_trained_graph_release(parent, require_k_drive=True, verify_payload_hashes=False)
     target = run / "candidate"
@@ -322,12 +324,16 @@ def _candidate(run, parent, source, aligned, learned_forms, learned_rules, stats
         "connection_layout_version": 2 if linked else 1,
         "parent_manifest_sha256": digest(parent / TRAINED_GRAPH_RELEASE_MANIFEST),
     }
+    if turns is not None:
+        source_id.update(turn_layout_version=1, turn_trainer_sha256=digest(Path(__file__).with_name("fit_crosswoz_turns.py")))
+        stats.update(turn_layouts=len(turns.layouts), turn_observations=len(turns.observations))
     teachers, teacher_rules = teacher(linked=linked)
     entities, facts = topology(source)
     target.mkdir()
     graph_path.parent.mkdir()
     provenance = tuple(sha256(_canonical_json(source_id)).digest())
-    write_graph(graph_path, provenance, learned_forms | teachers, learned_rules | teacher_rules, entities, facts, links)
+    write_graph(graph_path, provenance, learned_forms | teachers, learned_rules | teacher_rules,
+                entities, facts, links, turns.layouts if turns is not None else ())
     source_name = base.manifest["entry"]["source_manifest"]
     merged = _canonical_json({"format": "LOCAL_DEVELOPMENT_MODEL_IDENTITY_V1",
                               "inherited": json.loads((parent / source_name).read_bytes()), "selection": source_id})
@@ -335,7 +341,7 @@ def _candidate(run, parent, source, aligned, learned_forms, learned_rules, stats
     files = []
     for row in base.manifest["files"]:
         name = row["path"]
-        if name != source_name:
+        if name not in (source_name, relative):
             path = target / name
             path.parent.mkdir(parents=True, exist_ok=True)
             os.link(parent / name, path)
@@ -366,7 +372,30 @@ def _candidate(run, parent, source, aligned, learned_forms, learned_rules, stats
         db.executemany("INSERT INTO link VALUES(?,?,?,?)", (
             (encode_integer_tuple(key), ordinal, encode_integer_tuple(gap), dialogs)
             for key, witnesses in sorted(links.items()) for ordinal, gap, dialogs in witnesses))
+        if turns is not None:
+            _write_turn_evidence(db, turns)
     print(dict(stats), len(entities), len(facts), sha256(raw).hexdigest(), flush=True)
+
+
+def _write_turn_evidence(db, learning):
+    """保存原观察跨度、布局和逐位置的独立会话支持。"""
+    from pure_integer_ai.experiments.trained_selection_turns import MEMBER, TURN
+
+    db.executescript("CREATE TABLE turn_observation(dialogue TEXT,turn INTEGER,domain INTEGER,output_limit INTEGER,"
+                     "parts BLOB NOT NULL,PRIMARY KEY(dialogue,turn)) STRICT;"
+                     "CREATE TABLE turn_layout(key BLOB PRIMARY KEY,dialogs INTEGER NOT NULL) STRICT;"
+                     "CREATE TABLE turn_member(layout BLOB,ordinal INTEGER,units BLOB,dialogs INTEGER,"
+                     "PRIMARY KEY(layout,ordinal,units)) STRICT;")
+    db.executemany("INSERT INTO turn_observation VALUES(?,?,?,?,?)", (
+        (dialogue, turn, domain, limit, encode_integer_tuple(pack_record(
+            TURN, *(pack_record(MEMBER, (role, position, start, end), word)
+                    for role, position, start, end, word in parts))))
+        for dialogue, turn, domain, limit, parts in learning.observations))
+    db.executemany("INSERT INTO turn_layout VALUES(?,?)", (
+        (encode_integer_tuple(key), count) for key, (count, _) in sorted(learning.layouts.items())))
+    db.executemany("INSERT INTO turn_member VALUES(?,?,?,?)", (
+        (encode_integer_tuple(key), ordinal, encode_integer_tuple(word), count)
+        for key, (_, witnesses) in sorted(learning.layouts.items()) for ordinal, word, count in witnesses))
 
 
 def main():
@@ -376,6 +405,7 @@ def main():
     parser.add_argument("parent", type=Path)
     parser.add_argument("source", type=Path)
     parser.add_argument("--linked", action="store_true")
+    parser.add_argument("--turns", action="store_true")
     args = parser.parse_args()
     run, parent, source = (value.resolve(strict=True) for value in (args.run, args.parent, args.source))
     if any(path.drive.upper() != "K:" for path in (run, parent, source)) or run == source or parent == run:
@@ -385,7 +415,16 @@ def main():
     train = source / "train.json.zip"
     if digest(train) != TRAIN_SHA or digest(source / "LICENSE") != LICENSE_SHA:
         raise ValueError("CrossWOZ 训练分区或许可核验失败")
-    _candidate(run, parent, source, *fit_dialogue(train, linked=args.linked), linked=args.linked)
+    linked = args.linked or args.turns
+    fitted = fit_dialogue(train, linked=linked)
+    turns = None
+    if args.turns:
+        from fit_crosswoz_turns import learn_turns
+
+        turns = learn_turns(fitted[0], fitted[1], AREAS, ORDINARY_SUPPORT)
+        if not turns.layouts:
+            raise ValueError("训练分区缺少可采用的整轮结构")
+    _candidate(run, parent, source, *fitted, linked=linked, turns=turns)
 
 
 if __name__ == "__main__":

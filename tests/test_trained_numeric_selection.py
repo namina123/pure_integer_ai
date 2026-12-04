@@ -19,6 +19,9 @@ from pure_integer_ai.experiments.trained_selection_graph import (
 from pure_integer_ai.experiments.trained_selection_runtime import (
     _calculate, _read_input, build_selection, previous_selection, selection_hypothesis,
 )
+from pure_integer_ai.experiments.trained_selection_turns import (
+    CLOSING, CONNECTOR, DOMAIN_NAME, OPENING, REQUEST_CUE, read_turn, turn_key,
+)
 
 
 def _units(text):
@@ -75,6 +78,33 @@ def test_rank_keeps_delivered_members_and_revision_recomputes_conjunction():
     detail = SimpleNamespace(rule=SelectionRule(DETAIL, 0, 0, 2, 0, (), ((),)), conditions=())
     assert _calculate(graph, detail, prior, 50) is None
     assert _calculate(graph, detail, None, 50) is None
+
+
+def test_turn_members_preserve_postposed_request_and_disagree_with_conflicting_legacy_reading():
+    forms = {(1, 1): (ConditionForm(1, 1, LE, _units("票价"), (), _units("元以下")),),
+             (1, 2): (ConditionForm(1, 2, GE, _units("评分"), (), _units("分以上")),)}
+    postings = {(1, 1): ((1000, 1),), (1, 2): ((450, 1),)}
+    parts = ((OPENING, tuple(sorted((_units("你好"), _units("您好"))))),
+             (CONNECTOR, (_units("，"),)), (DOMAIN_NAME, (_units("景点"),)),
+             (CONNECTOR, (_units("，"),)), (1, ()), (CONNECTOR, (_units("、"),)), (2, ()),
+             (CONNECTOR, (_units("，"),)), (REQUEST_CUE, (_units("请推荐一个"),)),
+             (CLOSING, (_units("。"),)))
+    turn = read_turn(turn_key(1, 1, parts), forms, postings)
+    graph = TrainedSelectionGraph((), forms, (), {}, {}, postings, {}, turns=(turn,))
+    raw = _units("您好，景点，票价10元以下、评分4.5分以上，请推荐一个。")
+    request = graph.match(raw)
+    assert request.conditions == (Condition(1, LE, 1000), Condition(2, GE, 450))
+    assert request.links == turn[-1]
+    assert tuple(role for role, _, _ in request.layout) == tuple(role for role, _ in parts)
+    assert request.layout[0][1] == 0 and request.layout[-1][2] == len(raw)
+    assert all(left[2] == right[1] for left, right in zip(request.layout, request.layout[1:]))
+    assert graph.match(_units("你好，景点，票价10元以下、评分4.5分以上。")) is None
+    assert graph.match(_units("你好，景点，评分4.5分以上、票价10元以下，请推荐一个。")) is None
+    assert graph.match(_units("有人说：") + raw) is None
+    assert graph.match(raw + _units("不要推荐。")) is None
+    legacy = SelectionRule(FIND, 1, 2, 0, 0, request.rule.slots, request.rule.gaps)
+    conflict = TrainedSelectionGraph((), forms, (legacy,), {}, {}, postings, {}, turns=(turn,))
+    assert conflict.match(raw) is None
 
 
 def test_delivery_reopens_same_task_with_original_user_evidence(tmp_path):

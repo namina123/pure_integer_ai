@@ -4,6 +4,7 @@ from collections import defaultdict
 from contextlib import closing
 from dataclasses import dataclass, replace
 from hashlib import sha256
+from itertools import chain
 from pathlib import Path
 import sqlite3
 
@@ -13,6 +14,7 @@ from pure_integer_ai.cognition.shared.selection_program import (
 )
 from pure_integer_ai.cognition.shared.unicode_representation import validate_unicode_scalars
 from pure_integer_ai.cognition.understanding.query_open_roles import pack_record, unpack_record
+from pure_integer_ai.experiments.trained_selection_turns import SURFACE_ROLES, read_turn
 from pure_integer_ai.storage.integer_codec import decode_integer_tuple, encode_integer_tuple
 
 
@@ -145,41 +147,73 @@ class TrainedSelectionGraph:
     postings: dict
     presentation: dict
     composed: tuple = ()
+    turns: tuple = ()
 
     def match(self, units):
         """按完整有序跨度匹配，语义不同的候选竞争时维持未决。"""
         if not 1 <= len(units) <= MAX_INPUT:
             return None
+        exact = ((rule, tuple((gap,) for gap in rule.gaps), ()) for rule in self.rules)
+        legacy = ((rule, tuple(_gap_parts(rule.slots, alternatives)), identity, int(bool(identity)))
+                  for rule, alternatives, identity in chain(exact, self.composed))
+        turns = ((SelectionRule(FIND, domain, limit, 0, 0, (), ()), parts, identity, 2)
+                 for domain, limit, parts, identity in self.turns)
         visits = 0
         matches = {}
-        exact = ((rule, tuple((gap,) for gap in rule.gaps), ()) for rule in self.rules)
-        for rule, alternatives, identity in (*exact, *self.composed):
-            stack = [(0, 0, (), (), ())]
+        for rule, parts, identity, priority in chain(legacy, turns):
+            stack = [(0, 0, (), ())]
             while stack:
                 visits += 1
                 if visits > MAX_VISITS:
                     return None
-                index, start, conditions, layout, chosen = stack.pop()
-                for gap in alternatives[index]:
-                    end = start + len(gap)
-                    if units[start:end] != gap:
-                        continue
-                    sections = (*layout, (0, start, end)) if gap else layout
-                    gaps = (*chosen, gap)
-                    if index == len(rule.slots):
-                        if end == len(units):
-                            concrete = replace(rule, gaps=gaps) if identity else rule
-                            request = SelectionRequest(concrete, conditions, sections, identity)
-                            semantic = (rule.kind, rule.domain, rule.limit, rule.field, rule.direction, conditions)
-                            if semantic not in matches or (bool(identity), request.key()) < (
-                                    bool(matches[semantic].links), matches[semantic].key()):
-                                matches[semantic] = request
-                        continue
-                    field = rule.slots[index]
-                    for form in self.forms[rule.domain, field]:
-                        stack.extend((index + 1, stop, (*conditions, condition), (*sections, (field, end, stop)), gaps)
-                                     for stop, condition in form.matches(units, end))
-        return next(iter(matches.values())) if len(matches) == 1 else None
+                index, start, conditions, layout = stack.pop()
+                if index == len(parts):
+                    if start == len(units):
+                        concrete = _bound_rule(rule, units, layout) if identity else rule
+                        if concrete is None:
+                            continue
+                        request = SelectionRequest(concrete, conditions, layout, identity)
+                        semantic = (rule.kind, rule.domain, rule.limit, rule.field, rule.direction, conditions)
+                        if matches and semantic not in matches:
+                            return None
+                        rank = (priority, request.key())
+                        if semantic not in matches or rank < matches[semantic][0]:
+                            matches[semantic] = rank, request
+                    continue
+                role, choices = parts[index]
+                if choices:
+                    for word in choices:
+                        end = start + len(word)
+                        if units[start:end] == word:
+                            spans = (*layout, (role, start, end)) if word else layout
+                            stack.append((index + 1, end, conditions, spans))
+                else:
+                    for form in self.forms[rule.domain, role]:
+                        stack.extend((index + 1, end, (*conditions, condition), (*layout, (role, start, end)))
+                                     for end, condition in form.matches(units, start))
+        return next(iter(matches.values()))[1] if len(matches) == 1 else None
+
+
+def _gap_parts(slots, alternatives):
+    """将旧连接读法投影为同一有序成员序列，保留空连接。"""
+    for index, choices in enumerate(alternatives):
+        yield 0, choices
+        if index < len(slots):
+            yield slots[index], ()
+
+
+def _bound_rule(rule, units, layout):
+    """从已完整消费的原文跨度恢复既有规则的字段和间隙。"""
+    slots, gaps, cursor = [], [], 0
+    for role, start, end in layout:
+        if role and role not in SURFACE_ROLES:
+            slots.append(role)
+            gaps.append(units[cursor:start])
+            cursor = end
+    gaps.append(units[cursor:])
+    if sum(map(len, gaps)) > 96:
+        return None
+    return replace(rule, slots=tuple(slots), gaps=tuple(gaps))
 
 
 def rule_with_links(key):
@@ -212,9 +246,8 @@ def read_selection_graph(path):
     with closing(sqlite3.connect(file.as_uri() + "?mode=ro", uri=True)) as db:
         provenance, identity = (decode_integer_tuple(raw) for raw in db.execute(
             "SELECT provenance,identity FROM owner").fetchone())
-        tables = ("form", "rule", "entity", "fact", "presentation")
-        if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='links'").fetchone():
-            tables = (*tables, "links")
+        tables = ("form", "rule", "entity", "fact", "presentation", *(name for name in ("links", "turns")
+                  if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (name,)).fetchone()))
         roster = tuple(tuple(sorted(decode_integer_tuple(raw) for raw, in db.execute(f"SELECT key FROM {table}")))
                        for table in tables)
     if identity != selection_graph_identity(provenance, roster):
@@ -224,7 +257,8 @@ def read_selection_graph(path):
         form = ConditionForm.from_key(key)
         forms[form.domain, form.field].append(form)
     rules = tuple(SelectionRule.from_key(key) for key in roster[1])
-    composed = tuple(rule_with_links(key) for group in roster[5:] for key in group)
+    optional = dict(zip(tables[5:], roster[5:], strict=True))
+    composed = tuple(rule_with_links(key) for key in optional.get("links", ()))
     entities, facts, postings, presentation = {}, {}, defaultdict(list), {}
     for row in roster[2]:
         (entity, domain), name = unpack_record(row, ENTITY)
@@ -251,5 +285,7 @@ def read_selection_graph(path):
     ) or not {(INTRO,), (SEPARATOR,), (EMPTY,), (DETAIL_INTRO,)} <= presentation.keys()
             or any((rule.field, DETAIL) not in presentation for rule in rules if rule.kind == DETAIL)):
         raise ValueError("条件图缺少必需的词形、事实或规则")
+    turns = tuple(read_turn(key, forms, postings) for key in optional.get("turns", ()))
     return TrainedSelectionGraph(identity, dict(forms), rules, entities, facts,
-                                 {key: tuple(sorted(rows)) for key, rows in postings.items()}, presentation, composed)
+                                 {key: tuple(sorted(rows)) for key, rows in postings.items()},
+                                 presentation, composed, turns)
