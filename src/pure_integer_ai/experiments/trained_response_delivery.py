@@ -958,7 +958,7 @@ def record_open_response_delivery(
 def record_generic_response_delivery(
         memory: TrainedDialogueMemoryGraph, state: QueryState,
         generation: GenericResponseGeneration,
-        *, goal=None,
+        *, goal=None, selection_graph=None,
         ) -> GenericResponseDeliveryReceipt:
     """Adopt one current generic response without creating a Core fact."""
     if (not isinstance(memory, TrainedDialogueMemoryGraph)
@@ -966,9 +966,17 @@ def record_generic_response_delivery(
             or not isinstance(generation, GenericResponseGeneration)):
         raise TypeError("generic delivery requires typed Memory/query/generation")
     response = generation.response_plan
+    selection = False
     if generation.result_proof:
-        from pure_integer_ai.experiments.operation_result import verify_result_delivery
-        verify_result_delivery(memory, state, generation)
+        from pure_integer_ai.experiments.trained_selection_runtime import PROOF, verify_selection_delivery
+        selection = generation.result_proof[0] == PROOF
+        if selection:
+            if selection_graph is None:
+                raise ValueError("筛选交付缺少当前模型图")
+            verify_selection_delivery(selection_graph, memory, state, generation)
+        else:
+            from pure_integer_ai.experiments.operation_result import verify_result_delivery
+            verify_result_delivery(memory, state, generation)
     if (unvisited_frontier(state.frontier, state.visited)
             or any(root.status == ROOT_PENDING for root in state.roots)
             or {root.owner_space for root in state.roots} != {1, 2, 3}
@@ -1098,7 +1106,7 @@ def record_generic_response_delivery(
                 generation.emitted_units))
         uses.append(use)
         outcomes.append(outcome)
-    if generation.result_proof:
+    if generation.result_proof and not selection:
         from pure_integer_ai.experiments.operation_result import record_result_task
         record_result_task(memory, generation.result_proof, output.turn_seq, proof_hash)
     if goal is not None:

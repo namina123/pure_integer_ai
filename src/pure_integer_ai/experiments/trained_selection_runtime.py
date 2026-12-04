@@ -1,0 +1,291 @@
+"""把已训练的条件图接入当前 O/H/E、求值、生成与交付。"""
+
+from dataclasses import dataclass, replace
+
+from pure_integer_ai.cognition.shared.hypothesis import EVIDENCE_UNKNOWN
+from pure_integer_ai.cognition.shared.identity import OBJECT_STRUCTURE_CONCEPT, ObjectIdentity
+from pure_integer_ai.cognition.shared.memory_event import MemoryObjectRef
+from pure_integer_ai.cognition.shared.memory_record_identity import observation_reference_source
+from pure_integer_ai.cognition.shared.query_driver import unvisited_frontier
+from pure_integer_ai.cognition.shared.query_state import (
+    ROOT_PENDING, SPACE_CORE, SPACE_MEMORY, TERMINATION_BUDGET_EXHAUSTED, TERMINATION_OPERATION_RESULT,
+    BindingEntry, EvidenceEntry,
+)
+from pure_integer_ai.cognition.shared.response_plan import (
+    ResponsePlan, ResponseRealization, ResponseSlot, response_act_identity,
+)
+from pure_integer_ai.cognition.shared.selection_program import (
+    DETAIL, FIND, ORDER, REVISE, Condition, Selection, fixed_units, intersect_conditions, order_entities,
+)
+from pure_integer_ai.cognition.understanding.memory_intake import HypothesisIntakeDraft
+from pure_integer_ai.cognition.understanding.query_input_structure import STRUCTURE_CLOSED
+from pure_integer_ai.cognition.understanding.query_memory_candidates import (
+    MEMORY_CANDIDATE_VERSION, MEMORY_CATEGORY_SELECTION,
+)
+from pure_integer_ai.cognition.understanding.query_open_roles import pack_record, unpack_record
+from pure_integer_ai.cognition.understanding.query_relation_coverage import has_uncovered_closed_relation_modifier
+from pure_integer_ai.experiments.trained_dialogue_memory_graph import MemoryActiveStructures
+from pure_integer_ai.experiments.trained_property_repair import evidence_keys, repair_scope
+from pure_integer_ai.experiments.trained_response_delivery import (
+    DELIVERY_PROOF_IDENTITY, GenericResponseGeneration, read_delivery_proof,
+)
+from pure_integer_ai.experiments.trained_selection_graph import DETAIL_INTRO, EMPTY, FACT, INTRO, SEPARATOR
+
+
+SIGNAL, PROOF, ACTIVE, OUTPUT = range(93408, 93412)
+
+
+def selection_request(graph, structure):
+    """独立操作或断言已经占据完整作用域时，保留既有消费路径。"""
+    return graph.match(structure.token_values) if repair_scope(structure) else None
+
+
+def selection_query_view(graph, structure):
+    """完整筛选读法排除局部关系投影，保留有完整作用域的独立关系。"""
+    if selection_request(graph, structure) is None:
+        return structure
+    closed = any(item.state == STRUCTURE_CLOSED and item.required_open == 0
+                 and item.required_count == item.support_count and item.role_coverage > 0
+                 and item.conflict_count == 0 for item in structure.relation_candidates)
+    if closed and not has_uncovered_closed_relation_modifier(structure):
+        return structure
+    return replace(structure, semantic_candidates=(), relation_candidates=(), carrier_candidates=(),
+                   concept_links=(), concept_routes=(), open_relations=(), discourse_gaps=())
+
+
+def _signal(graph, source, request):
+    return pack_record(SIGNAL, graph.identity, source.stable_key(), request.key())
+
+
+def _candidate(signal):
+    return pack_record(MEMORY_CANDIDATE_VERSION, (MEMORY_CATEGORY_SELECTION,), signal)
+
+
+def selection_hypothesis(graph, structure, source):
+    """为完整条件或操作读法写入本轮有来源的开放假设。"""
+    request = selection_request(graph, structure)
+    if request is None:
+        return None
+    signal = _signal(graph, source, request)
+    return HypothesisIntakeDraft(signal, (SIGNAL,), _candidate(signal), signal, EVIDENCE_UNKNOWN,
+                                 reason_key=(SIGNAL,), detail=signal)
+
+
+def _read_input(graph, memory, observation):
+    """从原用户观察重读精确跨度和候选，并核对同源的 O/H/E。"""
+    if observation is None:
+        return None
+    source = observation_reference_source(observation)
+    if source.owner != memory.owner or source.source_id != memory.source_id:
+        return None
+    active = memory.active_structures(candidate_keys=(), observation_refs=(observation,), context_depth_limit=0)
+    observed = tuple(row for row in active.observations
+                     if row.observation_key == observation.stable_key() and row.speaker_kind == 1)
+    hypotheses = tuple(row for row in active.hypotheses
+                       if row.observation_key == observation.stable_key() and row.hypothesis_kind == (SIGNAL,))
+    if len(observed) != 1 or len(hypotheses) != 1:
+        return None
+    observed, = observed
+    hypothesis, = hypotheses
+    evidence = tuple(row for row in active.evidence if row.hypothesis_key == hypothesis.hypothesis_key)
+    record = memory.intake.source_intake.repository.read(observed.source_hash)
+    if record.source_key != source.stable_key() or len(evidence) != 1:
+        return None
+    request = graph.match(tuple(map(ord, record.raw_text)))
+    if request is None:
+        return None
+    signal = _signal(graph, source, request)
+    if (hypothesis.candidate_key != _candidate(signal) or evidence[0].detail != signal
+            or evidence[0].stance != EVIDENCE_UNKNOWN or evidence[0].source_ref != observed.source_ref):
+        return None
+    observed = replace(observed, hypothesis_keys=(hypothesis.hypothesis_key,))
+    return request, MemoryActiveStructures((observed,), hypotheses, evidence)
+
+
+@dataclass(frozen=True, slots=True)
+class DeliveredSelection:
+    """实际交付过的筛选任务及其续轮可采用的原用户证据。"""
+
+    selection: Selection
+    entities: tuple
+    delivery: tuple
+    inputs: MemoryActiveStructures
+
+
+def previous_selection(graph, memory, current):
+    """恢复紧邻的同会话交付，逐件核对现图身份、原输入和使用关系。"""
+    current_source = observation_reference_source(current)
+    if (current_source.owner != memory.owner or current_source.source_id != memory.source_id
+            or current_source.document_id <= 2):
+        return None
+    output_source = replace(current_source, document_id=current_source.document_id - 1)
+    if memory.intake.manifest(output_source) is None:
+        return None
+    memory.intake.require_current_manifest(output_source)
+    output = memory.intake.result_for_source(output_source).observation_ref
+    if output is None:
+        return None
+    episodes = memory.response_episodes_for(output)
+    if len(episodes) != 1:
+        return None
+    episode, = episodes
+    original = episode.input_observation_ref
+    source = observation_reference_source(original)
+    if (source != replace(current_source, document_id=current_source.document_id - 2)
+            or episode.selected_path_ref is None or episode.intent_ref is None
+            or episode.output_ref is None or episode.output_ref.value() != output):
+        return None
+    delivery = episode.selected_path_ref.value()
+    envelope = unpack_record(read_delivery_proof(memory, delivery), DELIVERY_PROOF_IDENTITY)
+    if (envelope[0] != (5,) or envelope[-1][:1] != (PROOF,)
+            or envelope[1:4] != (source.stable_key(), original.stable_key(),
+                                episode.intent_ref.value().stable_key())):
+        return None
+    identity, observation, request, active, _, entities, _, _ = unpack_record(envelope[-1], PROOF)
+    if identity != graph.identity or observation != original.stable_key():
+        return None
+    restored = _read_input(graph, memory, original)
+    adopted = tuple(ref.stable_key() for ref in episode.used_memory_refs)
+    if (restored is None or restored[0].key() != request or unpack_record(envelope[4], 1) != adopted
+            or not evidence_keys(restored[1]).issubset(adopted)):
+        return None
+    (domain, limit), *conditions = unpack_record(active, ACTIVE)
+    selection = Selection(domain, limit, tuple(Condition(*row) for row in conditions))
+    if (len(set(entities)) != len(entities) or len(entities) > selection.limit
+            or any(graph.entities.get(entity, (0,))[0] != domain for entity in entities)):
+        return None
+    return DeliveredSelection(selection, entities, delivery.stable_key(), restored[1])
+
+
+def _calculate(graph, request, prior, budget):
+    """执行本轮义务。修订重新查询原域，排序和追问只取前次交付对象。"""
+    rule = request.rule
+    if rule.kind == FIND:
+        selection = Selection(rule.domain, rule.limit, request.conditions)
+    elif prior is None:
+        return None
+    elif rule.kind == REVISE:
+        selection = prior.selection.revise(request.conditions[0])
+        if selection is None:
+            return None
+    else:
+        selection = prior.selection
+
+    if rule.kind in (FIND, REVISE):
+        result = intersect_conditions(selection, graph.postings, budget)
+        if result is None:
+            return None
+        entities, reads = result
+    elif rule.kind == ORDER:
+        entities = order_entities(prior.entities, graph.facts, rule.field, rule.direction)
+        if entities is None:
+            return None
+        reads = len(entities)
+    else:
+        entities = prior.entities
+        if len(entities) != 1 or (entities[0], rule.field) not in graph.facts:
+            return None
+        reads = 1
+    fields = (rule.field,) if rule.kind == DETAIL else tuple(dict.fromkeys(
+        (*(item.field for item in selection.conditions), *((rule.field,) if rule.kind == ORDER else ()))))
+    reads += len(entities) * (len(fields) + 1)
+    if reads > budget:
+        return None
+    witnesses = tuple(graph.facts[entity, field][1] for entity in entities for field in fields)
+    return selection, entities, witnesses, reads
+
+
+def _response(graph, request, prior, observation, dependencies, budget):
+    """在当前图取计算见证，按结果序生成 ResponsePlan 和交付证明。"""
+    result = _calculate(graph, request, prior, budget)
+    if result is None:
+        return None
+    selection, entities, witnesses, reads = result
+    rule = request.rule
+    active = pack_record(ACTIVE, (selection.domain, selection.limit), *(item.key() for item in selection.conditions))
+    link = () if prior is None else prior.delivery
+    proof = pack_record(PROOF, graph.identity, observation.stable_key(), request.key(),
+                        active, link, entities, pack_record(FACT, *witnesses), (reads,))
+    role = ObjectIdentity(OBJECT_STRUCTURE_CONCEPT, (OUTPUT, rule.kind))
+    label_hash = (int.from_bytes(bytes(graph.identity[:8]), "big") & ((1 << 63) - 1)) or 1
+
+    def text(parts):
+        return "".join(map(chr, parts))
+
+    intro = graph.presentation[(DETAIL_INTRO if rule.kind == DETAIL else INTRO,)]
+    separator = graph.presentation[SEPARATOR,]
+    items = tuple((entity, graph.entities[entity][1]) for entity in entities)
+    if rule.kind == DETAIL:
+        units = fixed_units(graph.facts[entities[0], rule.field][0]) + graph.presentation[rule.field, DETAIL]
+        items = ((entities[0], units),)
+    if not items:
+        intro, items = (), ((0, graph.presentation[EMPTY,]),)
+    slots = tuple(ResponseSlot(role, ObjectIdentity(OBJECT_STRUCTURE_CONCEPT, (OUTPUT, entity)),
+                               text(units), True, label_hash, allowed_node_kinds=(OBJECT_STRUCTURE_CONCEPT,))
+                  for entity, units in items)
+    surface = text(intro) + text(separator).join(slot.filler_surface for slot in slots)
+    act = response_act_identity((OUTPUT, rule.kind, int(bool(entities))))
+    memory_refs = tuple(MemoryObjectRef.from_stable_key(key) for key in sorted(dependencies))
+    plan = ResponsePlan(act, (), slots, (ResponseRealization(surface, role, label_hash, len(slots)),),
+                        (proof,), scope_and_time=(PROOF, rule.kind), memory_refs=memory_refs)
+    return GenericResponseGeneration(plan, observation, (PROOF, rule.kind), tuple(map(ord, surface)),
+                                     result_proof=proof), witnesses, reads
+
+
+def _current_response(graph, memory, observation, budget):
+    """组装可复算的当前与前序依赖，冷交付也使用同一条路径。"""
+    current = _read_input(graph, memory, observation)
+    if current is None:
+        return None
+    request, active = current
+    prior = previous_selection(graph, memory, observation) if request.rule.kind != FIND else None
+    dependencies = evidence_keys(active)
+    if prior is not None:
+        dependencies.update(evidence_keys(prior.inputs))
+    return _response(graph, request, prior, observation, dependencies, budget)
+
+
+def _state_covers(state, response):
+    """待采用的 O/H/E 必须已在三图查询中实际展开。"""
+    keys = {item.root_key for item in state.roots if item.owner_space == SPACE_MEMORY}
+    keys.update(key for item in state.evidence if item.space == SPACE_MEMORY
+                for key in (item.hypothesis_key, item.evidence_key))
+    return all(ref.stable_key() in keys for ref in response.response_plan.memory_refs)
+
+
+def build_selection(graph, memory, observation, state):
+    """完整的同轮图求值才产生可交付候选，遵守当前查询读取预算。"""
+    if (memory is None or observation is None or state.conflict_open
+            or state.termination == TERMINATION_BUDGET_EXHAUSTED
+            or {root.owner_space for root in state.roots} != {1, 2, 3}
+            or any(root.status == ROOT_PENDING for root in state.roots)
+            or unvisited_frontier(state.frontier, state.visited)):
+        return None
+    result = _current_response(graph, memory, observation, state.budget.max_reads - state.read_count)
+    if result is None or not _state_covers(state, result[0]):
+        return None
+    response, witnesses, reads = result
+    proof = response.result_proof
+    binding = BindingEntry((PROOF,), proof, space=SPACE_CORE, scope_key=state.query_key)
+    evidence = tuple(EvidenceEntry(source, proof, evidence_key=key, scope_key=state.query_key)
+                     for key in dict.fromkeys(witnesses) for _, source in (unpack_record(key, FACT),))
+    state = state.with_(termination=TERMINATION_OPERATION_RESULT, generation_ready=1,
+                        evidence_closed=1, required_slots_open=0, read_count=state.read_count + reads,
+                        bindings=(*state.bindings, binding), evidence=(*state.evidence, *evidence)).canonical()
+    return state, response, {"kind": 13, "selection_proof": list(proof),
+                             "surface_values": list(response.emitted_units)}
+
+
+def verify_selection_delivery(graph, memory, state, generation):
+    """真实送达前重跑图求值，核对当前状态、证据顺序和实际表层。"""
+    result = _current_response(graph, memory, generation.input_observation, state.budget.max_reads)
+    if result is None:
+        raise ValueError("无法重新求值当前筛选请求")
+    expected, witnesses, _ = result
+    binding = BindingEntry((PROOF,), generation.result_proof, space=SPACE_CORE, scope_key=state.query_key)
+    core_witnesses = {item.evidence_key for item in state.evidence
+                      if item.space == SPACE_CORE and item.hypothesis_key == generation.result_proof}
+    if (expected.result_proof != generation.result_proof or expected.stable_key() != generation.stable_key()
+            or set(witnesses) != core_witnesses or binding not in state.bindings
+            or state.termination != TERMINATION_OPERATION_RESULT or not _state_covers(state, generation)):
+        raise ValueError("筛选交付与当前图或会话证据不一致")

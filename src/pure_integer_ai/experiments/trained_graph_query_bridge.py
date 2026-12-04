@@ -1255,6 +1255,7 @@ class TrainedGraphQueryBridge:
             operation_result_graph_database: str | Path | None = None,
             operation_goal_graph_database: str | Path | None = None,
             property_question_graph_database: str | Path | None = None,
+            selection_graph_database: str | Path | None = None,
             event_time_generation_binding_overlay: str | Path | None = None,
             revision_cue_graph_database: str | Path | None = None,
             surface_artifact_database: str | Path | None = None,
@@ -1545,6 +1546,10 @@ class TrainedGraphQueryBridge:
             self.kdconv_runtime = None
             kdconv_facts = ()
         self.kdconv_facts = tuple(kdconv_facts)
+        self.selection_graph = None
+        if selection_graph_database is not None:
+            from pure_integer_ai.experiments.trained_selection_graph import read_selection_graph
+            self.selection_graph = read_selection_graph(selection_graph_database)
         self.property_question_graph = None
         if property_question_graph_database is not None:
             from pure_integer_ai.experiments.trained_property_question_graph import read_property_question_graph
@@ -1609,6 +1614,10 @@ class TrainedGraphQueryBridge:
                     session_id=session_id,
                     input_projector=self.input_projector,
                 )
+                if self.selection_graph is not None:
+                    from functools import partial
+                    from pure_integer_ai.experiments.trained_selection_runtime import selection_hypothesis
+                    self.memory.user_selection_hypothesis = partial(selection_hypothesis, self.selection_graph)
                 if self.property_question_graph is not None:
                     from functools import partial
                     if self.property_question_graph.topic_grammar is not None:
@@ -2163,6 +2172,14 @@ class TrainedGraphQueryBridge:
         user_topic = getattr(self, "_user_property_topic", None)
         if user_topic is not None:
             selected = _merge_memory_active_structures(selected, user_topic)
+        if getattr(self, "selection_graph", None) is not None and self._input_observation_ref is not None:
+            from pure_integer_ai.cognition.shared.selection_program import FIND
+            from pure_integer_ai.experiments.trained_selection_runtime import previous_selection, selection_request
+            request = selection_request(self.selection_graph, input_structure)
+            if request is not None and request.rule.kind != FIND:
+                prior = previous_selection(self.selection_graph, self.memory, self._input_observation_ref)
+                if prior is not None:
+                    selected = _merge_memory_active_structures(selected, prior.inputs)
         # Open predicate-covered relations may produce category-6/7 Memory
         # topic routes for bounded recall, but they are not active discourse
         # topics until the current typed relation is genuinely closed. Keep
@@ -5413,6 +5430,13 @@ class TrainedGraphQueryBridge:
         # one open Memory candidate for one logical slot.
         input_structure = self._filter_relation_question_open_scope(
             input_structure)
+        if (getattr(self, "selection_graph", None) is not None
+                and artifact_input is None and input_observation_ref is not None):
+            from pure_integer_ai.experiments.trained_selection_runtime import selection_query_view
+            selected_view = selection_query_view(self.selection_graph, input_structure)
+            if selected_view is not input_structure:
+                self._kdconv_query_propositions = set()
+                input_structure = selected_view
         # Preserve the exact predicate contract carried by a complete or WH
         # question parse.  A binary filler pair may belong to several Core
         # relations; when the requested relation is not uniquely closed, the
@@ -7361,6 +7385,17 @@ class TrainedGraphQueryBridge:
                     state = state.with_(termination=TERMINATION_CLARIFY_MISSING_BINDING,
                         evidence_closed=0, generation_ready=0,
                         required_slots_open=max(1, state.required_slots_open))
+        if (getattr(self, "selection_graph", None) is not None and not operation_program_route
+                and not composition_present and not resolved_reference_resolutions
+                and (response_plan is None or not response_plan.claim_refs)):
+            from pure_integer_ai.experiments.trained_selection_runtime import build_selection, selection_request
+            if selection_request(self.selection_graph, input_structure) is not None:
+                selection = build_selection(self.selection_graph, self.memory, self._input_observation_ref, state)
+                if selection is not None:
+                    state, response, generation = selection
+                    response_plan = response.response_plan
+                    self._pending_response_delivery = (state, response)
+                    tracer.record(state, state.termination)
         if generation is not None and resolved_reference_resolutions:
             reference_contexts = self._reference_generation_contexts()
             (reference_objects, _reference_evidence, reference_memory,
@@ -7503,7 +7538,7 @@ class TrainedGraphQueryBridge:
                     )):
                 goal = None
             receipt = record_generic_response_delivery(
-                self.memory, state, generation, goal=goal)
+                self.memory, state, generation, goal=goal, selection_graph=getattr(self, "selection_graph", None))
         else:
             receipt = record_open_response_delivery(
                 self.memory, state, generation, tuple(map(ord, surface)))

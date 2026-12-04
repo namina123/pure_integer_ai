@@ -1,0 +1,121 @@
+"""验证筛选读法与条件、排序及事实证据的绑定。"""
+
+from functools import partial
+from types import SimpleNamespace
+
+from pure_integer_ai.cognition.shared.query_state import ROOT_EMPTY, SPACE_MEMORY, EvidenceEntry, QueryRoot, QueryState
+
+from pure_integer_ai.cognition.shared.selection_program import (
+    ASCENDING, BETWEEN, DETAIL, EQ, FIND, GE, LE, ORDER, REVISE, Condition, Selection,
+    fixed_spans, fixed_units, intersect_conditions, order_entities,
+)
+from pure_integer_ai.cognition.understanding.query_open_roles import pack_record
+from pure_integer_ai.cognition.understanding.query_input_structure import TrainedInputStructureProjector
+from pure_integer_ai.experiments.trained_dialogue_memory_graph import TrainedDialogueMemoryGraph
+from pure_integer_ai.experiments.trained_response_delivery import record_generic_response_delivery
+from pure_integer_ai.experiments.trained_selection_graph import (
+    DETAIL_INTRO, EMPTY, FACT, INTRO, SEPARATOR, ConditionForm, SelectionRule, TrainedSelectionGraph,
+)
+from pure_integer_ai.experiments.trained_selection_runtime import (
+    _calculate, _read_input, build_selection, previous_selection, selection_hypothesis,
+)
+
+
+def _units(text):
+    return tuple(map(ord, text))
+
+
+def test_condition_joins_preserve_inclusive_endpoints_and_missing_values():
+    selection = Selection(1, 3, (Condition(1, BETWEEN, 200, 300), Condition(2, GE, 450)))
+    postings = {(1, 1): ((100, 1), (200, 2), (250, 3), (300, 4)),
+                (1, 2): ((400, 2), (450, 4), (500, 1))}
+    assert intersect_conditions(selection, postings, 5) == ((4,), 5)
+    assert intersect_conditions(selection, postings, 4) is None
+    assert selection.revise(Condition(1, LE, 100)).conditions == (
+        Condition(1, LE, 100), selection.conditions[1])
+    assert selection.revise(Condition(3, EQ, 0)) is None
+    assert fixed_spans(_units("4.50分"), 0)[-1] == (4, 450)
+    assert fixed_units(410) == _units("4.1")
+    assert fixed_units(405) == _units("4.05")
+
+
+def test_complete_ordered_layout_rejects_quoted_or_competing_conditions():
+    bounds = ConditionForm(1, 1, BETWEEN, _units("票价"), _units("-"), _units("元"))
+    score = ConditionForm(1, 2, GE, _units("评分"), (), _units("分以上"))
+    rule = SelectionRule(FIND, 1, 3, 0, 0, (1, 2), (_units("求"), _units("、"), _units("的景点。")))
+    graph = TrainedSelectionGraph((), {(1, 1): (bounds,), (1, 2): (score,)}, (rule,), {}, {}, {}, {})
+    request = graph.match(_units("求票价2-3元、评分4.5分以上的景点。"))
+    assert request.conditions == (Condition(1, BETWEEN, 200, 300), Condition(2, GE, 450))
+    assert request.layout == ((0, 0, 1), (1, 1, 7), (0, 7, 8), (2, 8, 16), (0, 16, 20))
+    assert graph.match(_units("「求票价2-3元、评分4.5分以上的景点。」")) is None
+    assert graph.match(_units("求评分4.5分以上、票价2-3元的景点。")) is None
+    conflicting = ConditionForm(1, 2, LE, score.prefix, (), score.suffix)
+    competition = TrainedSelectionGraph((), {(1, 1): (bounds,), (1, 2): (score, conflicting)},
+                                        (rule,), {}, {}, {}, {})
+    assert competition.match(_units("求票价2-3元、评分4.5分以上的景点。")) is None
+
+
+def test_rank_keeps_delivered_members_and_revision_recomputes_conjunction():
+    facts = {(1, 1): (200, ()), (2, 1): (200, ()), (3, 1): (300, ()),
+             (1, 2): (500, ()), (2, 2): (450, ()), (3, 2): (400, ())}
+    facts = {key: (value, pack_record(FACT, (*key, value, 1), (3,))) for key, (value, _) in facts.items()}
+    selection = Selection(1, 2, (Condition(1, EQ, 200), Condition(2, GE, 450)))
+    graph = SimpleNamespace(facts=facts, postings={
+        (1, 1): ((200, 1), (200, 2), (300, 3)), (1, 2): ((400, 3), (450, 2), (500, 1))})
+    prior = SimpleNamespace(selection=selection, entities=(1, 2))
+    rank = SimpleNamespace(rule=SelectionRule(ORDER, 0, 0, 2, ASCENDING, (), ((),)), conditions=())
+    assert _calculate(graph, rank, prior, 50)[1] == (2, 1)
+    assert order_entities((2, 1), facts, 1, ASCENDING) == (1, 2)
+    assert order_entities((2, 1), facts, 3, ASCENDING) is None
+    correction = SimpleNamespace(rule=SelectionRule(REVISE, 0, 0, 0, 0, (1,), ((), ())),
+                                 conditions=(Condition(1, EQ, 300),))
+    revised = _calculate(graph, correction, prior, 50)
+    assert revised[0].conditions == (Condition(1, EQ, 300), Condition(2, GE, 450))
+    assert revised[1] == ()
+    detail = SimpleNamespace(rule=SelectionRule(DETAIL, 0, 0, 2, 0, (), ((),)), conditions=())
+    assert _calculate(graph, detail, prior, 50) is None
+    assert _calculate(graph, detail, None, 50) is None
+
+
+def test_delivery_reopens_same_task_with_original_user_evidence(tmp_path):
+    source = (5,) * 32
+    form = ConditionForm(1, 2, GE, _units("评分"), (), _units("分以上"))
+    find = SelectionRule(FIND, 1, 3, 0, 0, (2,), (_units("找"), _units("的景点。")))
+    rank = SelectionRule(ORDER, 0, 0, 2, ASCENDING, (), (_units("升序。"),))
+    graph = TrainedSelectionGraph(
+        source, {(1, 2): (form,)}, (find, rank), {1: (1, _units("乙")), 2: (1, _units("甲"))},
+        {(entity, 2): (value, pack_record(FACT, (entity, 2, value, entity), source))
+         for entity, value in ((1, 500), (2, 450))},
+        {(1, 2): ((450, 2), (500, 1))},
+        {(INTRO,): _units("结果 "), (SEPARATOR,): _units("、"), (EMPTY,): _units("暂无"),
+         (DETAIL_INTRO,): _units("数值 ")},
+    )
+    path = tmp_path / "selection-session.sqlite3"
+    projector = TrainedInputStructureProjector(())
+
+    def deliver(memory, raw, expected, *, resume=False):
+        """构造已消费 O/H/E 的查询，模拟实际送达后登记。"""
+        memory.user_selection_hypothesis = partial(selection_hypothesis, graph)
+        turn = memory.append(raw, speaker_kind=1)
+        observation = memory.intake.result_for_source(turn.source).observation_ref
+        _, current = _read_input(graph, memory, observation)
+        prior = previous_selection(graph, memory, observation)
+        assert (prior is not None) == resume
+        active = (current, prior.inputs) if prior is not None else (current,)
+        roots = tuple(QueryRoot(space, (space,), ROOT_EMPTY, 1) for space in (1, 3))
+        roots += tuple(QueryRoot(SPACE_MEMORY, row.observation_key, ROOT_EMPTY, 1)
+                       for group in active for row in group.observations)
+        evidence = tuple(EvidenceEntry(row.source_ref, row.hypothesis_key, space=SPACE_MEMORY,
+                                       evidence_key=row.evidence_key)
+                         for group in active for row in group.evidence)
+        state, generation, value = build_selection(graph, memory, observation,
+                                                    QueryState((7,), roots=roots, evidence=evidence))
+        assert value["kind"] == 13
+        assert generation.response_plan.surface() == expected
+        generation.response_plan.stable_key()
+        record_generic_response_delivery(memory, state, generation, selection_graph=graph)
+
+    with TrainedDialogueMemoryGraph(path, input_projector=projector) as memory:
+        deliver(memory, "找评分4分以上的景点。", "结果 乙、甲")
+    with TrainedDialogueMemoryGraph(path, input_projector=projector) as memory:
+        deliver(memory, "升序。", "结果 甲、乙", resume=True)

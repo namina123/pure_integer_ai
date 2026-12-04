@@ -435,6 +435,7 @@ class _DialogueObservationParser:
     input_structure: QueryInputStructure | None = None
     topic_hypothesis: Callable[[QueryInputStructure | None, SourceRef], HypothesisIntakeDraft | None] | None = None
     property_hypothesis: Callable[[QueryInputStructure | None, SourceRef], HypothesisIntakeDraft | None] | None = None
+    selection_hypothesis: Callable[[QueryInputStructure | None, SourceRef], HypothesisIntakeDraft | None] | None = None
 
     def __post_init__(self) -> None:
         if type(self.stance) is not int or self.stance not in {
@@ -694,6 +695,10 @@ class _DialogueObservationParser:
             question = self.property_hypothesis(input_structure, source.source)
             if question is not None:
                 hypotheses = (*hypotheses, question)
+        if self.selection_hypothesis is not None:
+            selection = self.selection_hypothesis(input_structure, source.source)
+            if selection is not None:
+                hypotheses = (*hypotheses, selection)
         return ObservationIntakeDraft(
             (_DIALOGUE_MEMORY_NAMESPACE, source.source.document_id),
             MemoryLinkedRef.object(context),
@@ -746,7 +751,7 @@ class TrainedDialogueMemoryGraph:
     __slots__ = (
         "path", "backend", "intake", "owner", "session_id",
         "source_id", "input_projector",
-        "user_topic_hypothesis", "user_property_hypothesis",
+        "user_topic_hypothesis", "user_property_hypothesis", "user_selection_hypothesis",
         "_next_turn_seq", "candidate_index", "occurrence_index",
         "_response_episode_hashes", "_response_episode_watermark",
     )
@@ -784,6 +789,7 @@ class TrainedDialogueMemoryGraph:
             self.input_projector = input_projector
             self.user_topic_hypothesis = None
             self.user_property_hypothesis = None
+            self.user_selection_hypothesis = None
             self.source_id = (
                 Hasher("trained_dialogue_memory.session_source.v1").h63(
                     self.owner.stable_key()) or 1)
@@ -862,7 +868,8 @@ class TrainedDialogueMemoryGraph:
                       if speaker_kind == 1 else (),
                       input_structure,
                       self.user_topic_hypothesis if speaker_kind == 1 and stance == EVIDENCE_SUPPORT else None,
-                      self.user_property_hypothesis if speaker_kind == 1 and stance == EVIDENCE_SUPPORT else None))
+                      self.user_property_hypothesis if speaker_kind == 1 and stance == EVIDENCE_SUPPORT else None,
+                      self.user_selection_hypothesis if speaker_kind == 1 and stance == EVIDENCE_SUPPORT else None))
         appended, _result = self._append_with_parser(
             surface, speaker_kind=speaker_kind, parser=parser)
         return appended
