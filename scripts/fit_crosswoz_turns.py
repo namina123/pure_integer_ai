@@ -96,9 +96,9 @@ def _member_scopes(parts):
                  for index, (role, position, *_) in enumerate(parts))
 
 
-def learn_turns(aligned, learned_forms, areas, support):
-    """从条件对齐提取角色观察，归纳有独立证据的整轮布局。"""
-    courses = {(info[0], limit, position): _course(area, limit, position)
+def observe_turns(aligned, learned_forms, areas, course):
+    """用给定课程为已对齐条件查找完整、连续的角色观察。"""
+    courses = {(info[0], limit, position): course(area, limit, position)
                for area, info in areas.items() for limit in (1, 3) for position in range(3)}
     observations = []
     for dialogue, turn, key, spans in aligned:
@@ -108,9 +108,15 @@ def learn_turns(aligned, learned_forms, areas, support):
         parts = _parts(rule, courses, spans)
         if parts and len(parts) <= MAX_TURN_PARTS:
             observations.append((dialogue, turn, rule.domain, rule.limit, parts))
+    return tuple(observations)
+
+
+def learn_turns(aligned, learned_forms, areas, support):
+    """从条件对齐提取角色观察，归纳有独立证据的整轮布局。"""
+    observations = observe_turns(aligned, learned_forms, areas, _course)
     layouts = {turn_key(domain, limit, choices): (count, witnesses)
                for domain, limit, choices, count, witnesses in supported_layouts(observations, support)}
-    return TurnLearning(layouts, tuple(observations))
+    return TurnLearning(layouts, observations)
 
 
 def supported_layouts(observations, support):

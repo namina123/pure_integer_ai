@@ -334,7 +334,7 @@ def write_graph(path, provenance, forms, rules, entities, facts, links, turns=()
 
 
 def _candidate(run, parent, source, aligned, learned_forms, learned_rules, stats, links, *,
-               linked, turns=None, clauses=None, detail_training=None):
+               linked, turns=None, clauses=None, detail_training=None, fragments=None):
     """复用只读父组件，将新条件图和来源身份登记到候选清单。"""
     base = load_trained_graph_release(parent, require_k_drive=True, verify_payload_hashes=False)
     target = run / "candidate"
@@ -359,6 +359,14 @@ def _candidate(run, parent, source, aligned, learned_forms, learned_rules, stats
                          clause_trainer_sha256=digest(Path(__file__).with_name("fit_crosswoz_clauses.py")))
         stats.update(clause_layouts=len(clauses.layouts), clause_observations=len(clauses.observations))
         layouts.update(clauses.layouts)
+    fragment_layouts = {}
+    if fragments is not None:
+        expanded, projected = fragments
+        source_id.update(fragment_layout_version=1,
+                         fragment_trainer_sha256=digest(Path(__file__).with_name("fit_crosswoz_fragments.py")))
+        stats.update(expanded_layouts=len(expanded), projected_layouts=len(projected.layouts),
+                     fragment_observations=len(projected.observations))
+        fragment_layouts = projected.layouts | expanded
     teachers, teacher_rules = teacher(linked=linked)
     catalog = catalog_rows(source)
     entities, facts = topology(catalog)
@@ -379,7 +387,7 @@ def _candidate(run, parent, source, aligned, learned_forms, learned_rules, stats
     graph_path.parent.mkdir()
     provenance = tuple(sha256(_canonical_json(source_id)).digest())
     write_graph(graph_path, provenance, learned_forms | teachers, learned_rules | teacher_rules,
-                entities, facts, links, layouts, directory=directory, details=details)
+                entities, facts, links, layouts | fragment_layouts, directory=directory, details=details)
     source_name = base.manifest["entry"]["source_manifest"]
     merged = _canonical_json({"format": "LOCAL_DEVELOPMENT_MODEL_IDENTITY_V1",
                               "inherited": json.loads((parent / source_name).read_bytes()), "selection": source_id})
@@ -420,6 +428,8 @@ def _candidate(run, parent, source, aligned, learned_forms, learned_rules, stats
             for key, witnesses in sorted(links.items()) for ordinal, gap, dialogs in witnesses))
         if turns is not None:
             _write_turn_evidence(db, turns.observations, layouts)
+        if fragments is not None:
+            _write_turn_evidence(db, fragments[1].observations, fragment_layouts, prefix="fragment")
         if clauses is not None:
             db.execute("CREATE TABLE clause_observation(dialogue TEXT,turn INTEGER,domain INTEGER,output_limit INTEGER,"
                        "leading_members INTEGER,trailing_members INTEGER,PRIMARY KEY(dialogue,turn)) STRICT")
@@ -429,23 +439,23 @@ def _candidate(run, parent, source, aligned, learned_forms, learned_rules, stats
     print(dict(stats), len(entities), len(facts), sha256(raw).hexdigest(), flush=True)
 
 
-def _write_turn_evidence(db, observations, layouts):
-    """保存原观察跨度、布局和逐位置的独立会话支持。"""
+def _write_turn_evidence(db, observations, layouts, *, prefix="turn"):
+    """为训练阶段保存原观察跨度、布局和逐位置的独立会话支持。"""
     from pure_integer_ai.experiments.trained_selection_turns import MEMBER, TURN
 
-    db.executescript("CREATE TABLE turn_observation(dialogue TEXT,turn INTEGER,domain INTEGER,output_limit INTEGER,"
+    db.executescript(f"CREATE TABLE {prefix}_observation(dialogue TEXT,turn INTEGER,domain INTEGER,output_limit INTEGER,"
                      "parts BLOB NOT NULL,PRIMARY KEY(dialogue,turn)) STRICT;"
-                     "CREATE TABLE turn_layout(key BLOB PRIMARY KEY,dialogs INTEGER NOT NULL) STRICT;"
-                     "CREATE TABLE turn_member(layout BLOB,ordinal INTEGER,units BLOB,dialogs INTEGER,"
+                     f"CREATE TABLE {prefix}_layout(key BLOB PRIMARY KEY,dialogs INTEGER NOT NULL) STRICT;"
+                     f"CREATE TABLE {prefix}_member(layout BLOB,ordinal INTEGER,units BLOB,dialogs INTEGER,"
                      "PRIMARY KEY(layout,ordinal,units)) STRICT;")
-    db.executemany("INSERT INTO turn_observation VALUES(?,?,?,?,?)", (
+    db.executemany(f"INSERT INTO {prefix}_observation VALUES(?,?,?,?,?)", (
         (dialogue, turn, domain, limit, encode_integer_tuple(pack_record(
             TURN, *(pack_record(MEMBER, (role, position, start, end), word)
                     for role, position, start, end, word in parts))))
         for dialogue, turn, domain, limit, parts in observations))
-    db.executemany("INSERT INTO turn_layout VALUES(?,?)", (
+    db.executemany(f"INSERT INTO {prefix}_layout VALUES(?,?)", (
         (encode_integer_tuple(key), count) for key, (count, _) in sorted(layouts.items())))
-    db.executemany("INSERT INTO turn_member VALUES(?,?,?,?)", (
+    db.executemany(f"INSERT INTO {prefix}_member VALUES(?,?,?,?)", (
         (encode_integer_tuple(key), ordinal, encode_integer_tuple(word), count)
         for key, (_, witnesses) in sorted(layouts.items()) for ordinal, word, count in witnesses))
 
@@ -460,6 +470,8 @@ def main():
     parser.add_argument("--turns", action="store_true")
     parser.add_argument("--clauses", action="store_true")
     parser.add_argument("--details", action="store_true")
+    parser.add_argument("--fragments", action="store_true",
+                        help="保留目录续问，增加同域局部角色排列")
     args = parser.parse_args()
     run, parent, source = (value.resolve(strict=True) for value in (args.run, args.parent, args.source))
     if any(path.drive.upper() != "K:" for path in (run, parent, source)) or run == source or parent == run:
@@ -469,11 +481,12 @@ def main():
     train = source / "train.json.zip"
     if digest(train) != TRAIN_SHA or digest(source / "LICENSE") != LICENSE_SHA:
         raise ValueError("CrossWOZ 训练分区或许可核验失败")
-    include_clauses = args.clauses or args.details
+    include_details = args.details or args.fragments
+    include_clauses = args.clauses or include_details
     linked = args.linked or args.turns or include_clauses
     dialogues = read_training(train)
     fitted = fit_dialogues(dialogues, linked=linked)
-    turns, clauses = None, None
+    turns, clauses, fragments = None, None, None
     if args.turns or include_clauses:
         from fit_crosswoz_turns import learn_turns
 
@@ -486,8 +499,14 @@ def main():
         clauses = learn_clauses(turns.observations, ORDINARY_SUPPORT)
         if not clauses.layouts:
             raise ValueError("训练分区缺少可复用的外围分句")
+    if args.fragments:
+        from fit_crosswoz_fragments import fit_fragments
+
+        fragments = fit_fragments(fitted[0], fitted[1], AREAS, ORDINARY_SUPPORT)
+        if not fragments[1].layouts:
+            raise ValueError("训练分区缺少可复用的局部排列")
     _candidate(run, parent, source, *fitted, linked=linked, turns=turns, clauses=clauses,
-               detail_training=dialogues if args.details else None)
+               detail_training=dialogues if include_details else None, fragments=fragments)
 
 
 if __name__ == "__main__":
