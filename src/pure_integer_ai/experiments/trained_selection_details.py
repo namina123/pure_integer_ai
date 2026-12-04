@@ -1,0 +1,101 @@
+"""筛选后属性续问的有序角色和目录值。"""
+
+from dataclasses import dataclass
+from collections import defaultdict
+from hashlib import sha256
+
+from pure_integer_ai.cognition.shared.selection_program import MAX_RESULTS
+from pure_integer_ai.cognition.shared.unicode_representation import validate_unicode_scalars
+from pure_integer_ai.cognition.understanding.query_open_roles import pack_record, unpack_record
+from pure_integer_ai.experiments.trained_selection_turns import (
+    CLOSING, CONNECTOR, DOMAIN_NAME, MAX_LITERAL_WIDTH, MEMBER, OPENING, REQUEST_CUE,
+)
+from pure_integer_ai.storage.integer_codec import encode_integer_tuple
+
+
+DETAIL_TURN, DIRECTORY_VALUE, REFERENCE, PROPERTY, QUESTION, VICINITY = range(93425, 93431)
+ADDRESS, TELEPHONE, HOURS, HOTEL_TYPE, DISHES, NEARBY_ATTRACTION, NEARBY_HOTEL, NEARBY_RESTAURANT, DURATION, SUBWAY = range(5, 15)
+TEXT, IDENTIFIER, WORD_LIST, ENTITY_LIST = range(1, 5)
+TARGET_DOMAINS = {NEARBY_ATTRACTION: 1, NEARBY_HOTEL: 2, NEARBY_RESTAURANT: 3}
+VALUE_KINDS = {ADDRESS: TEXT, TELEPHONE: IDENTIFIER, HOURS: TEXT, HOTEL_TYPE: TEXT,
+               DISHES: WORD_LIST, DURATION: TEXT, SUBWAY: TEXT,
+               **dict.fromkeys(TARGET_DOMAINS, ENTITY_LIST)}
+DETAIL_ROLES = frozenset((OPENING, REQUEST_CUE, DOMAIN_NAME, REFERENCE, CONNECTOR,
+                          VICINITY, QUESTION, PROPERTY, CLOSING))
+
+
+def detail_turn_key(domain, field, parts):
+    """按观察到的次序保存属性、指称、疑问和其它表层成员。"""
+    return pack_record(DETAIL_TURN, (domain, field),
+                       *(pack_record(MEMBER, (role,), *words) for role, words in parts))
+
+
+def read_detail_turn(key, available):
+    """读取一个有独立属性角色和完整表层范围的续问布局。"""
+    (domain, field), *members = unpack_record(key, DETAIL_TURN)
+    parts = []
+    for member in members:
+        (role,), *words = unpack_record(member, MEMBER)
+        if (role not in DETAIL_ROLES or not words or words != sorted(set(words))
+                or any(not 1 <= len(word) <= MAX_LITERAL_WIDTH for word in words)):
+            raise ValueError("续问布局词形不规范")
+        for word in words:
+            validate_unicode_scalars(word)
+        parts.append((role, tuple(words)))
+    roles = tuple(role for role, _ in parts)
+    if ((domain, field) not in available or roles.count(PROPERTY) != 1
+            or roles.count(DOMAIN_NAME) != bool(domain)
+            or roles.count(REFERENCE) + roles.count(DOMAIN_NAME) > 1
+            or sum(max(map(len, words)) for _, words in parts) > MAX_LITERAL_WIDTH):
+        raise ValueError("续问缺少独立属性或合法作用域")
+    return domain, field, tuple(parts), tuple(sha256(encode_integer_tuple(key)).digest())
+
+
+def index_detail_turns(keys, available):
+    """为挂载与留出测量构造相同的首字符索引。"""
+    index = defaultdict(list)
+    for key in keys:
+        detail = read_detail_turn(key, available)
+        for first in sorted({word[0] for word in detail[2][0][1]}):
+            index[first].append(detail)
+    return dict(index)
+
+
+@dataclass(frozen=True, slots=True)
+class DirectoryValue:
+    """一个有来源行身份的值，以及按目录位置投影的可交付成员。"""
+
+    key: tuple
+    units: tuple
+    partial: bool
+
+
+def read_directory_value(key, entities):
+    """核对类型、来源和目标域，按有效目录成员的原序投影。"""
+    (entity, field, kind, line), source, *members = unpack_record(key, DIRECTORY_VALUE)
+    if (entity not in entities or kind != VALUE_KINDS.get(field) or line < 1
+            or len(source) != 32 or any(byte > 255 for byte in source)
+            or not members or (kind != WORD_LIST and len(members) != 1)):
+        raise ValueError("目录属性缺少类型、唯一对象或来源")
+    if kind == ENTITY_LIST:
+        targets, = members
+        domain = TARGET_DOMAINS[field]
+        known = tuple(target for target in targets if target)
+        if (len(set(known)) != len(known) or entity in known
+                or any(entities.get(target, (0,))[0] != domain for target in known)):
+            raise ValueError("周边关系含重复目标或异域身份")
+        values = tuple(entities[target][1] for target in known[:MAX_RESULTS])
+        length = len(targets)
+    else:
+        for member in members:
+            if not member:
+                raise ValueError("目录属性含空值")
+            validate_unicode_scalars(member)
+        if kind == IDENTIFIER and not any(48 <= unit <= 57 for unit in members[0]):
+            raise ValueError("电话标识缺少数字")
+        if kind == WORD_LIST and len(set(members)) != len(members):
+            raise ValueError("目录列举成员重复")
+        values, length = tuple(members[:MAX_RESULTS]), len(members)
+    if not values:
+        raise ValueError("目录属性无可解析成员")
+    return (entity, field), DirectoryValue(key, values, len(values) < length)

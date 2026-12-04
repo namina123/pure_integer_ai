@@ -20,7 +20,7 @@ from pure_integer_ai.experiments.trained_graph_release import (
     TRAINED_GRAPH_RELEASE_DIGEST, TRAINED_GRAPH_RELEASE_MANIFEST, _canonical_json, load_trained_graph_release,
 )
 from pure_integer_ai.experiments.trained_selection_graph import (
-    DETAIL_INTRO, EMPTY, ENTITY, FACT, INTRO, LINKS, PRESENTATION, SEPARATOR,
+    DETAIL_INTRO, DETAIL_PARTIAL, EMPTY, ENTITY, FACT, INTRO, LINKS, PRESENTATION, SEPARATOR,
     ConditionForm, SelectionRule, read_selection_graph, selection_graph_identity,
 )
 from pure_integer_ai.storage.integer_codec import encode_integer_tuple
@@ -228,9 +228,13 @@ def learn_links(aligned, learned_forms):
 
 def fit_dialogue(path, *, linked=False):
     """从固定训练 ZIP 读取完整会话后执行对齐。"""
+    return fit_dialogues(read_training(path), linked=linked)
+
+
+def read_training(path):
+    """载入固定训练 ZIP 中的相邻原始会话轮次。"""
     with ZipFile(path) as archive, archive.open("train.json") as stream:
-        dialogues = json.load(stream)
-    return fit_dialogues(dialogues, linked=linked)
+        return json.load(stream)
 
 
 def fit_dialogues(dialogues, *, linked=False):
@@ -267,8 +271,8 @@ def fit_dialogues(dialogues, *, linked=False):
     return aligned, learned_forms, learned_rules, statistics, links
 
 
-def topology(source):
-    """把结构化数值字段编成可独立回读来源行的属性命题。"""
+def catalog_rows(source):
+    """读取有物理校验和原始行身份的三份目录。"""
     catalog = []
     for domain, filename, expected in AREAS.values():
         file = source / filename
@@ -277,9 +281,14 @@ def topology(source):
         records = json.loads(file.read_bytes(), parse_float=str)
         for line, (name, properties) in enumerate(records, 1):
             catalog.append((domain, units(name), line, expected, properties))
+    return tuple(sorted(catalog))
+
+
+def topology(catalog):
+    """把结构化数值字段编成可独立回读来源行的属性命题。"""
     entities, facts = [], []
     identity_counts = Counter((domain, name) for domain, name, *_ in catalog)
-    for entity, (domain, name, line, expected, properties) in enumerate(sorted(catalog), 1):
+    for entity, (domain, name, line, expected, properties) in enumerate(catalog, 1):
         if identity_counts[domain, name] != 1:
             continue
         entities.append(pack_record(ENTITY, (entity, domain), name))
@@ -290,10 +299,16 @@ def topology(source):
     return entities, facts
 
 
-def write_graph(path, provenance, forms, rules, entities, facts, links, turns=()):
+def write_graph(path, provenance, forms, rules, entities, facts, links, turns=(), *, directory=(), details=()):
     """写规范整数关系和课程输出成员，不复制来源正文或对话。"""
     present = {(INTRO,): "符合已知条件的有：", (SEPARATOR,): "、", (EMPTY,): "暂未找到已知符合条件的条目。",
                (DETAIL_INTRO,): "已知数值为：", **{(field, DETAIL): unit for field, unit, _ in FIELDS.values()}}
+    if directory:
+        from fit_crosswoz_details import DIRECTORY_FIELDS
+
+        present.update({(DETAIL_INTRO, field): f"目录{slot}："
+                        for slot, (field, _) in DIRECTORY_FIELDS.items()})
+        present[DETAIL_PARTIAL,] = "（部分条目）"
     words = tuple(pack_record(PRESENTATION, address, units(text)) for address, text in present.items())
     tables = ("form", "rule", "entity", "fact", "presentation")
     parts = (forms, rules, entities, facts, words)
@@ -301,6 +316,10 @@ def write_graph(path, provenance, forms, rules, entities, facts, links, turns=()
         tables, parts = (*tables, "links"), (*parts, links)
     if turns:
         tables, parts = (*tables, "turns"), (*parts, turns)
+    if directory:
+        tables, parts = (*tables, "directory"), (*parts, directory)
+    if details:
+        tables, parts = (*tables, "detail_turn"), (*parts, details)
     rows = tuple(tuple(sorted(keys)) for keys in parts)
     key = selection_graph_identity(provenance, rows)
     with closing(sqlite3.connect(path)) as db, db:
@@ -315,7 +334,7 @@ def write_graph(path, provenance, forms, rules, entities, facts, links, turns=()
 
 
 def _candidate(run, parent, source, aligned, learned_forms, learned_rules, stats, links, *,
-               linked, turns=None, clauses=None):
+               linked, turns=None, clauses=None, detail_training=None):
     """复用只读父组件，将新条件图和来源身份登记到候选清单。"""
     base = load_trained_graph_release(parent, require_k_drive=True, verify_payload_hashes=False)
     target = run / "candidate"
@@ -341,12 +360,26 @@ def _candidate(run, parent, source, aligned, learned_forms, learned_rules, stats
         stats.update(clause_layouts=len(clauses.layouts), clause_observations=len(clauses.observations))
         layouts.update(clauses.layouts)
     teachers, teacher_rules = teacher(linked=linked)
-    entities, facts = topology(source)
+    catalog = catalog_rows(source)
+    entities, facts = topology(catalog)
+    directory, details, detail_learning = (), (), None
+    if detail_training is not None:
+        from fit_crosswoz_details import directory_rows, learn_details, write_detail_evidence
+
+        source_id.update(detail_layout_version=1,
+                         detail_trainer_sha256=digest(Path(__file__).with_name("fit_crosswoz_details.py")))
+        directory = directory_rows(catalog, entities)
+        detail_learning = learn_details(detail_training, catalog)
+        details = tuple(key for key, *_ in detail_learning.layouts)
+        if not directory or not details:
+            raise ValueError("训练分区缺少可采用的目录关系或续问布局")
+        stats.update(detail_learning.stats)
+        stats["directory_values"] = len(directory)
     target.mkdir()
     graph_path.parent.mkdir()
     provenance = tuple(sha256(_canonical_json(source_id)).digest())
     write_graph(graph_path, provenance, learned_forms | teachers, learned_rules | teacher_rules,
-                entities, facts, links, layouts)
+                entities, facts, links, layouts, directory=directory, details=details)
     source_name = base.manifest["entry"]["source_manifest"]
     merged = _canonical_json({"format": "LOCAL_DEVELOPMENT_MODEL_IDENTITY_V1",
                               "inherited": json.loads((parent / source_name).read_bytes()), "selection": source_id})
@@ -391,6 +424,8 @@ def _candidate(run, parent, source, aligned, learned_forms, learned_rules, stats
             db.execute("CREATE TABLE clause_observation(dialogue TEXT,turn INTEGER,domain INTEGER,output_limit INTEGER,"
                        "leading_members INTEGER,trailing_members INTEGER,PRIMARY KEY(dialogue,turn)) STRICT")
             db.executemany("INSERT INTO clause_observation VALUES(?,?,?,?,?,?)", clauses.observations)
+        if detail_learning is not None:
+            write_detail_evidence(db, detail_learning)
     print(dict(stats), len(entities), len(facts), sha256(raw).hexdigest(), flush=True)
 
 
@@ -424,6 +459,7 @@ def main():
     parser.add_argument("--linked", action="store_true")
     parser.add_argument("--turns", action="store_true")
     parser.add_argument("--clauses", action="store_true")
+    parser.add_argument("--details", action="store_true")
     args = parser.parse_args()
     run, parent, source = (value.resolve(strict=True) for value in (args.run, args.parent, args.source))
     if any(path.drive.upper() != "K:" for path in (run, parent, source)) or run == source or parent == run:
@@ -433,22 +469,25 @@ def main():
     train = source / "train.json.zip"
     if digest(train) != TRAIN_SHA or digest(source / "LICENSE") != LICENSE_SHA:
         raise ValueError("CrossWOZ 训练分区或许可核验失败")
-    linked = args.linked or args.turns or args.clauses
-    fitted = fit_dialogue(train, linked=linked)
+    include_clauses = args.clauses or args.details
+    linked = args.linked or args.turns or include_clauses
+    dialogues = read_training(train)
+    fitted = fit_dialogues(dialogues, linked=linked)
     turns, clauses = None, None
-    if args.turns or args.clauses:
+    if args.turns or include_clauses:
         from fit_crosswoz_turns import learn_turns
 
         turns = learn_turns(fitted[0], fitted[1], AREAS, ORDINARY_SUPPORT)
         if not turns.layouts:
             raise ValueError("训练分区缺少可采用的整轮结构")
-    if args.clauses:
+    if include_clauses:
         from fit_crosswoz_clauses import learn_clauses
 
         clauses = learn_clauses(turns.observations, ORDINARY_SUPPORT)
         if not clauses.layouts:
             raise ValueError("训练分区缺少可复用的外围分句")
-    _candidate(run, parent, source, *fitted, linked=linked, turns=turns, clauses=clauses)
+    _candidate(run, parent, source, *fitted, linked=linked, turns=turns, clauses=clauses,
+               detail_training=dialogues if args.details else None)
 
 
 if __name__ == "__main__":

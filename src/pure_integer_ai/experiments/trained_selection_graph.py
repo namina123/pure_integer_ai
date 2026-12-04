@@ -2,7 +2,7 @@
 
 from collections import defaultdict
 from contextlib import closing
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from itertools import chain
 from pathlib import Path
@@ -14,6 +14,7 @@ from pure_integer_ai.cognition.shared.selection_program import (
 )
 from pure_integer_ai.cognition.shared.unicode_representation import validate_unicode_scalars
 from pure_integer_ai.cognition.understanding.query_open_roles import pack_record, unpack_record
+from pure_integer_ai.experiments.trained_selection_details import index_detail_turns, read_directory_value
 from pure_integer_ai.experiments.trained_selection_turns import (
     LEADING_CLAUSE, MAX_LITERAL_WIDTH, SURFACE_ROLES, TRAILING_CLAUSE, read_turn,
 )
@@ -24,7 +25,7 @@ GRAPH, FORM, RULE, REQUEST, LAYOUT, ENTITY, FACT, PRESENTATION = range(93400, 93
 LINKS = 93412
 MAX_INPUT = 256
 MAX_VISITS = 4096
-INTRO, SEPARATOR, EMPTY, DETAIL_INTRO = range(1, 5)
+INTRO, SEPARATOR, EMPTY, DETAIL_INTRO, DETAIL_PARTIAL = range(1, 6)
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,7 +111,7 @@ class SelectionRule:
             REVISE: not any((rule.domain, rule.limit, rule.field, rule.direction)) and len(slots) == 1,
             ORDER: not any((rule.domain, rule.limit, len(slots))) and rule.field > 0
                    and rule.direction in (ASCENDING, DESCENDING),
-            DETAIL: not any((rule.domain, rule.limit, rule.direction, len(slots))) and rule.field > 0,
+            DETAIL: not any((rule.limit, rule.direction, len(slots))) and rule.field > 0,
         }
         if (not valid.get(rule.kind) or len(gaps) != len(slots) + 1 or not any(gaps)
                 or sum(map(len, gaps)) > MAX_LITERAL_WIDTH or any(field < 1 for field in slots)):
@@ -150,6 +151,8 @@ class TrainedSelectionGraph:
     presentation: dict
     composed: tuple = ()
     turns: tuple = ()
+    directory: dict = field(default_factory=dict)
+    detail_turns: dict = field(default_factory=dict)
 
     def match(self, units):
         """按完整有序跨度匹配，语义不同的候选竞争时维持未决。"""
@@ -161,9 +164,11 @@ class TrainedSelectionGraph:
         turns = ((SelectionRule(FIND, domain, limit, 0, 0, (), ()), parts, identity,
                   2 + int(parts[0][0] == LEADING_CLAUSE or parts[-1][0] == TRAILING_CLAUSE))
                  for domain, limit, parts, identity in self.turns)
+        details = ((SelectionRule(DETAIL, domain, 0, detail_field, 0, (), ()), parts, identity, 1)
+                   for domain, detail_field, parts, identity in self.detail_turns.get(units[0], ()))
         visits = 0
         matches = {}
-        for rule, parts, identity, priority in chain(legacy, turns):
+        for rule, parts, identity, priority in chain(legacy, turns, details):
             stack = [(0, 0, (), ())]
             while stack:
                 visits += 1
@@ -209,7 +214,7 @@ def _bound_rule(rule, units, layout):
     """从已完整消费的原文跨度恢复既有规则的字段和间隙。"""
     slots, gaps, cursor = [], [], 0
     for role, start, end in layout:
-        if role and role not in SURFACE_ROLES:
+        if rule.kind == FIND and role and role not in SURFACE_ROLES:
             slots.append(role)
             gaps.append(units[cursor:start])
             cursor = end
@@ -249,7 +254,8 @@ def read_selection_graph(path):
     with closing(sqlite3.connect(file.as_uri() + "?mode=ro", uri=True)) as db:
         provenance, identity = (decode_integer_tuple(raw) for raw in db.execute(
             "SELECT provenance,identity FROM owner").fetchone())
-        tables = ("form", "rule", "entity", "fact", "presentation", *(name for name in ("links", "turns")
+        tables = ("form", "rule", "entity", "fact", "presentation",
+                  *(name for name in ("links", "turns", "directory", "detail_turn")
                   if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?", (name,)).fetchone()))
         roster = tuple(tuple(sorted(decode_integer_tuple(raw) for raw, in db.execute(f"SELECT key FROM {table}")))
                        for table in tables)
@@ -289,6 +295,18 @@ def read_selection_graph(path):
             or any((rule.field, DETAIL) not in presentation for rule in rules if rule.kind == DETAIL)):
         raise ValueError("条件图缺少必需的词形、事实或规则")
     turns = tuple(read_turn(key, forms, postings) for key in optional.get("turns", ()))
+    directory = {}
+    for key in optional.get("directory", ()):
+        address, value = read_directory_value(key, entities)
+        if address in directory or address in facts:
+            raise ValueError("目录属性缺少唯一值")
+        directory[address] = value
+    if directory and ((DETAIL_PARTIAL,) not in presentation
+                      or any((DETAIL_INTRO, key[1]) not in presentation for key in directory)):
+        raise ValueError("目录属性缺少输出词形")
+    available = {(entities[entity][0], detail_field) for entity, detail_field in chain(facts, directory)}
+    available.update((0, detail_field) for _, detail_field in tuple(available))
+    detail_turns = index_detail_turns(optional.get("detail_turn", ()), available)
     return TrainedSelectionGraph(identity, dict(forms), rules, entities, facts,
                                  {key: tuple(sorted(rows)) for key, rows in postings.items()},
-                                 presentation, composed, turns)
+                                 presentation, composed, turns, directory, detail_turns)

@@ -29,7 +29,8 @@ from pure_integer_ai.experiments.trained_property_repair import evidence_keys, r
 from pure_integer_ai.experiments.trained_response_delivery import (
     DELIVERY_PROOF_IDENTITY, GenericResponseGeneration, read_delivery_proof,
 )
-from pure_integer_ai.experiments.trained_selection_graph import DETAIL_INTRO, EMPTY, FACT, INTRO, SEPARATOR
+from pure_integer_ai.experiments.trained_selection_details import TARGET_DOMAINS
+from pure_integer_ai.experiments.trained_selection_graph import DETAIL_INTRO, DETAIL_PARTIAL, EMPTY, FACT, INTRO, SEPARATOR
 
 
 SIGNAL, PROOF, ACTIVE, OUTPUT = range(93408, 93412)
@@ -149,6 +150,8 @@ def previous_selection(graph, memory, current):
     if (restored is None or restored[0].key() != request or unpack_record(envelope[4], 1) != adopted
             or not evidence_keys(restored[1]).issubset(adopted)):
         return None
+    if restored[0].rule.kind == DETAIL and restored[0].rule.field in TARGET_DOMAINS:
+        return None
     (domain, limit), *conditions = unpack_record(active, ACTIVE)
     selection = Selection(domain, limit, tuple(Condition(*row) for row in conditions))
     if (len(set(entities)) != len(entities) or len(entities) > selection.limit
@@ -183,7 +186,14 @@ def _calculate(graph, request, prior, budget):
         reads = len(entities)
     else:
         entities = prior.entities
-        if len(entities) != 1 or (entities[0], rule.field) not in graph.facts:
+        if len(entities) != 1 or rule.domain not in (0, selection.domain):
+            return None
+        address = entities[0], rule.field
+        value = graph.directory.get(address)
+        if value is not None:
+            reads = 2 + len(value.units)
+            return (selection, entities, (value.key,), reads) if reads <= budget else None
+        if address not in graph.facts:
             return None
         reads = 1
     fields = (rule.field,) if rule.kind == DETAIL else tuple(dict.fromkeys(
@@ -214,16 +224,26 @@ def _response(graph, request, prior, observation, dependencies, budget):
 
     intro = graph.presentation[(DETAIL_INTRO if rule.kind == DETAIL else INTRO,)]
     separator = graph.presentation[SEPARATOR,]
-    items = tuple((entity, graph.entities[entity][1]) for entity in entities)
+    items = tuple(((entity,), graph.entities[entity][1]) for entity in entities)
+    tail = ()
     if rule.kind == DETAIL:
-        units = fixed_units(graph.facts[entities[0], rule.field][0]) + graph.presentation[rule.field, DETAIL]
-        items = ((entities[0], units),)
+        entity, = entities
+        address = entity, rule.field
+        value = graph.directory.get(address)
+        if value is None:
+            units = fixed_units(graph.facts[address][0]) + graph.presentation[rule.field, DETAIL]
+            items = (((entity,), units),)
+        else:
+            intro = graph.presentation[DETAIL_INTRO, rule.field]
+            items = tuple(((entity, rule.field, ordinal), units) for ordinal, units in enumerate(value.units, 1))
+            if value.partial:
+                tail = graph.presentation[DETAIL_PARTIAL,]
     if not items:
-        intro, items = (), ((0, graph.presentation[EMPTY,]),)
-    slots = tuple(ResponseSlot(role, ObjectIdentity(OBJECT_STRUCTURE_CONCEPT, (OUTPUT, entity)),
+        intro, items = (), (((0,), graph.presentation[EMPTY,]),)
+    slots = tuple(ResponseSlot(role, ObjectIdentity(OBJECT_STRUCTURE_CONCEPT, (OUTPUT, *identity)),
                                text(units), True, label_hash, allowed_node_kinds=(OBJECT_STRUCTURE_CONCEPT,))
-                  for entity, units in items)
-    surface = text(intro) + text(separator).join(slot.filler_surface for slot in slots)
+                  for identity, units in items)
+    surface = text(intro) + text(separator).join(slot.filler_surface for slot in slots) + text(tail)
     act = response_act_identity((OUTPUT, rule.kind, int(bool(entities))))
     memory_refs = tuple(MemoryObjectRef.from_stable_key(key) for key in sorted(dependencies))
     plan = ResponsePlan(act, (), slots, (ResponseRealization(surface, role, label_hash, len(slots)),),
@@ -267,8 +287,8 @@ def build_selection(graph, memory, observation, state):
     response, witnesses, reads = result
     proof = response.result_proof
     binding = BindingEntry((PROOF,), proof, space=SPACE_CORE, scope_key=state.query_key)
-    evidence = tuple(EvidenceEntry(source, proof, evidence_key=key, scope_key=state.query_key)
-                     for key in dict.fromkeys(witnesses) for _, source in (unpack_record(key, FACT),))
+    evidence = tuple(EvidenceEntry(unpack_record(key, key[0])[1], proof, evidence_key=key, scope_key=state.query_key)
+                     for key in dict.fromkeys(witnesses))
     state = state.with_(termination=TERMINATION_OPERATION_RESULT, generation_ready=1,
                         evidence_closed=1, required_slots_open=0, read_count=state.read_count + reads,
                         bindings=(*state.bindings, binding), evidence=(*state.evidence, *evidence)).canonical()
