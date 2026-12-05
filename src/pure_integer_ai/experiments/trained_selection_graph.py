@@ -19,6 +19,9 @@ from pure_integer_ai.experiments.trained_selection_details import (
     COMPOUND_DETAIL, MAX_DETAIL_FIELDS, NEARBY_FIELDS, PROPERTY, TARGET_DOMAINS, index_detail_turns,
     read_directory_value,
 )
+from pure_integer_ai.experiments.trained_selection_property_clauses import (
+    PropertyClauses, index_property_clauses, match_property_clauses,
+)
 from pure_integer_ai.experiments.trained_selection_turns import (
     ANCHOR_NAME, DISPLAYED_REFERENCE, DISPLAYED_SCOPE, DISPLAYED_TURN, LEADING_CLAUSE, MAX_LITERAL_WIDTH,
     NEARBY_ROLES, NEARBY_SCOPE, NEARBY_TURN, SURFACE_ROLES, TRAILING_CLAUSE, TURN,
@@ -33,7 +36,7 @@ LINKS = 93412
 REQUIRED_TABLES = ("form", "rule", "entity", "fact", "presentation")
 OPTIONAL_TABLES = ("links", "turns", "directory", "detail_turn",
                    "typed_value", "typed_fact", "typed_form", "typed_alias", "nearby_turn", "displayed_turn",
-                   "condition_group", "condition_binding", "compound_detail")
+                   "condition_group", "condition_binding", "compound_detail", "property_clause", "property_link")
 MAX_INPUT = 256
 MAX_VISITS = 4096
 INTRO, SEPARATOR, EMPTY, DETAIL_INTRO, DETAIL_PARTIAL = range(1, 6)
@@ -196,6 +199,7 @@ class TrainedSelectionGraph:
     displayed_turns: tuple = ()
     condition_turns: tuple = ()
     compound_details: dict = field(default_factory=dict)
+    property_clauses: PropertyClauses | None = None
     _all_turns: tuple = field(init=False, repr=False, compare=False)
     _turn_starts: tuple = field(init=False, repr=False, compare=False)
     _condition_starts: tuple = field(init=False, repr=False, compare=False)
@@ -208,7 +212,7 @@ class TrainedSelectionGraph:
         """从图内的角色和词形派生布局起点、字段位置和必要字段。"""
         all_turns = self.turns + self.nearby_turns + self.displayed_turns
         names, widths = defaultdict(list), defaultdict(set)
-        if self.nearby_turns or any(role == ANCHOR_NAME for items in
+        if self.nearby_turns or self.property_clauses or any(role == ANCHOR_NAME for items in
                                     chain(self.detail_turns.values(), self.compound_details.values())
                                     for _, _, parts, _ in items for role, _ in parts):
             for node, (_, name) in sorted(self.entities.items()):
@@ -296,7 +300,15 @@ class TrainedSelectionGraph:
             derived = self._find_candidates(units, self.condition_turns, self._condition_starts)
             request, remaining = self._match_candidates(units, derived, remaining)
         if request is None and remaining and self.compound_details:
-            request, _ = self._match_candidates(units, self._detail_candidates(units, self.compound_details), remaining)
+            request, remaining = self._match_candidates(
+                units, self._detail_candidates(units, self.compound_details), remaining)
+        if request is None and remaining and self.property_clauses is not None:
+            read = match_property_clauses(self, units, remaining)
+            if read is not None:
+                (domain, subject, fields), spans, proof = read
+                rule = _bound_rule(SelectionRule(DETAIL, domain, 0, 0, 0, fields, ()), units, spans)
+                if rule is not None:
+                    request = SelectionRequest(rule, (), spans, proof, subject=subject)
         return request
 
     def _match_candidates(self, units, candidates, remaining):
@@ -485,6 +497,10 @@ def read_selection_graph(path):
         raise ValueError("并列目录布局必须按类型分表")
     detail_turns = index_detail_turns(detail_keys, available)
     compound_details = index_detail_turns(compound_keys, available)
+    clause_keys, clause_links = records.get("property_clause", ()), records.get("property_link", ())
+    if bool(clause_keys) != bool(clause_links):
+        raise ValueError("分句与连接须共同挂载")
+    property_clauses = index_property_clauses(clause_keys, clause_links, available) if clause_keys else None
     nearby_keys = records.get("nearby_turn", ())
     if any(key[:1] != (NEARBY_TURN,) for key in nearby_keys):
         raise ValueError("邻接筛选表包含其他义务")
@@ -506,6 +522,8 @@ def read_selection_graph(path):
     group_fields = {field for entries in chain(detail_turns.values(), compound_details.values())
                     for _, fields, _, _ in entries
                     if isinstance(fields, tuple) for field in fields}
+    if property_clauses is not None:
+        group_fields.update(clause.field for entries in property_clauses.starts.values() for clause in entries)
     if group_fields and not ({(DETAIL_UNKNOWN,), (DETAIL_FIELD_SEPARATOR,)}
                              | {(DETAIL_FIELD_LABEL, field) for field in group_fields}) <= presentation.keys():
         raise ValueError("多属性续问缺少完整输出词形")
@@ -513,4 +531,4 @@ def read_selection_graph(path):
                                  {key: tuple(sorted(rows)) for key, rows in postings.items()},
                                  presentation, composed, turns, directory, detail_turns, typed_witnesses,
                                  frozenset(available), nearby_turns, displayed_turns, condition_turns,
-                                 compound_details)
+                                 compound_details, property_clauses)

@@ -99,18 +99,12 @@ def joined_properties(roles, property_roles):
             and all(left < join < right for left, join, right in zip(positions[:-1], joins, positions[1:], strict=True)))
 
 
-def read_detail_turn(key, available):
-    """读取原有单字段布局或带显式连接的多字段布局。"""
-    group = key[:1] == (DETAIL_GROUP,)
-    named = key[:1] == (NAMED_DETAIL,)
-    compound = key[:1] == (COMPOUND_DETAIL,)
-    tag = key[0] if group or named or compound else DETAIL_TURN
-    (domain, *fields), *members = unpack_record(key, tag)
-    roles_allowed = DETAIL_ROLES | {DETAIL_JOIN} if group or named or compound else DETAIL_ROLES
+def read_detail_members(members, roles_allowed, *, allow_anchor=False):
+    """校验字段读法的字面成员及唯一的动态名称槽类型。"""
     parts = []
     for member in members:
         (role,), *words = unpack_record(member, MEMBER)
-        if (named or compound) and role == ANCHOR_NAME and not words:
+        if allow_anchor and role == ANCHOR_NAME and not words:
             parts.append((role, ()))
             continue
         if (role not in roles_allowed or not words or words != sorted(set(words))
@@ -119,6 +113,18 @@ def read_detail_turn(key, available):
         for word in words:
             validate_unicode_scalars(word)
         parts.append((role, tuple(words)))
+    return tuple(parts)
+
+
+def read_detail_turn(key, available):
+    """读取原有单字段布局或带显式连接的多字段布局。"""
+    group = key[:1] == (DETAIL_GROUP,)
+    named = key[:1] == (NAMED_DETAIL,)
+    compound = key[:1] == (COMPOUND_DETAIL,)
+    tag = key[0] if group or named or compound else DETAIL_TURN
+    (domain, *fields), *members = unpack_record(key, tag)
+    roles_allowed = DETAIL_ROLES | {DETAIL_JOIN} if group or named or compound else DETAIL_ROLES
+    parts = read_detail_members(members, roles_allowed, allow_anchor=named or compound)
     roles = tuple(role for role, _ in parts)
     valid_fields = (2 <= len(fields) <= MAX_DETAIL_FIELDS and len(set(fields)) == len(fields)
                     and not set(fields).intersection(TARGET_DOMAINS)
@@ -135,7 +141,7 @@ def read_detail_turn(key, available):
             or roles.count(REFERENCE) + roles.count(DOMAIN_NAME) > 1
             or sum(max(map(len, words), default=0) for _, words in parts) > MAX_LITERAL_WIDTH):
         raise ValueError("续问缺少独立属性或合法作用域")
-    return domain, tuple(fields) if len(fields) > 1 else fields[0], tuple(parts), tuple(sha256(encode_integer_tuple(key)).digest())
+    return domain, tuple(fields) if len(fields) > 1 else fields[0], parts, tuple(sha256(encode_integer_tuple(key)).digest())
 
 
 def index_detail_turns(keys, available):

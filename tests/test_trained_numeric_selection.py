@@ -12,13 +12,14 @@ from pure_integer_ai.cognition.shared.selection_program import (
     ASCENDING, BETWEEN, DETAIL, EQ, FIND, GE, LE, MEMBER_OF, ORDER, REVISE, Condition, Selection,
     fixed_spans, fixed_units, intersect_conditions, order_entities,
 )
-from pure_integer_ai.cognition.understanding.query_open_roles import pack_record
+from pure_integer_ai.cognition.understanding.query_open_roles import pack_record, unpack_record
 from pure_integer_ai.cognition.understanding.query_input_structure import TrainedInputStructureProjector
 from pure_integer_ai.experiments import trained_selection_graph
 from pure_integer_ai.experiments.trained_dialogue_memory_graph import TrainedDialogueMemoryGraph
 from pure_integer_ai.experiments.trained_response_delivery import record_generic_response_delivery
 from pure_integer_ai.experiments.trained_selection_details import (
-    ADDRESS, DETAIL_JOIN, DIRECTORY_VALUE, ENTITY_LIST, IDENTIFIER, NEARBY_RESTAURANT, PROPERTY, REFERENCE,
+    ADDRESS, DETAIL_JOIN, DIRECTORY_VALUE, ENTITY_LIST, IDENTIFIER, NEARBY_ATTRACTION, NEARBY_HOTEL,
+    NEARBY_RESTAURANT, PROPERTY, REFERENCE,
     TELEPHONE, VICINITY, compound_detail_key, detail_group_key, index_detail_turns, named_detail_key,
     read_detail_turn, read_directory_value,
 )
@@ -34,6 +35,9 @@ from pure_integer_ai.experiments.trained_selection_runtime import (
     _calculate, _detail_group_surface, _read_input, _single_surface, build_selection, previous_selection,
     selection_hypothesis,
 )
+from pure_integer_ai.experiments.trained_selection_property_clauses import (
+    PROPERTY_CHAIN, index_property_clauses, property_clause_key, property_link_key, property_signature,
+)
 from pure_integer_ai.experiments.trained_selection_turns import (
     ANCHOR_NAME, ANCHOR_REFERENCE, CLOSING, CONNECTOR, DISPLAYED_REFERENCE, DOMAIN_NAME, LEADING_CLAUSE,
     NEARBY_CUE, OPENING, REQUEST_CUE, TRAILING_CLAUSE, displayed_turn_key, nearby_turn_key, read_turn, turn_key,
@@ -45,6 +49,56 @@ from pure_integer_ai.experiments.trained_selection_values import (
 
 def _units(text):
     return tuple(map(ord, text))
+
+
+def test_property_clauses_compose_ordered_fields_and_share_only_observed_scope():
+    """分句拼接须整轮消费、字段独立、来源唯一且词序稳定。"""
+    source = (8,) * 32
+    facts = {(1, 1): (450, pack_record(FACT, (1, 1, 450, 1), source))}
+    entities = {1: (2, _units("甲酒店")), 2: (3, _units("乙餐馆")), 3: (1, _units("丙景点"))}
+    directory = dict(read_directory_value(key, entities) for key in (
+        pack_record(DIRECTORY_VALUE, (1, NEARBY_RESTAURANT, ENTITY_LIST, 1), source, (2,)),
+        pack_record(DIRECTORY_VALUE, (1, NEARBY_ATTRACTION, ENTITY_LIST, 1), source, (3,)),
+    ))
+    clauses = (
+        property_clause_key(2, 1, 1, ((ANCHOR_NAME, ()), (PROPERTY, (_units("评分多少"),)))),
+        property_clause_key(0, 1, 1, ((PROPERTY, (_units("评分多少"),)),)),
+        property_clause_key(0, NEARBY_RESTAURANT, 1, (
+            (VICINITY, (_units("周边"),)), (PROPERTY, (_units("餐馆"),)), (CLOSING, (_units("呢"),)))),
+        property_clause_key(0, NEARBY_ATTRACTION, 0, ((PROPERTY, (_units("景点"),)),)),
+    )
+    scalar = property_signature(1, 0, 1)
+    list_with_scope = property_signature(NEARBY_RESTAURANT, 1, 1)
+    shared_scope = property_signature(NEARBY_ATTRACTION, 0, 0)
+    join = _units("、")
+    links = (
+        property_link_key(scalar, list_with_scope, 0, join),
+        property_link_key(list_with_scope, shared_scope, 0, join),
+    )
+    fields = frozenset((scope, field) for scope in (0, 2) for field in (1, NEARBY_RESTAURANT, NEARBY_ATTRACTION))
+    graph = TrainedSelectionGraph(source, {}, (), entities, facts, {}, {}, directory=directory,
+                                  detail_availability=fields,
+                                  property_clauses=index_property_clauses(clauses, links, fields))
+    raw = "甲酒店评分多少、周边餐馆呢、景点"
+    request = graph.match(_units(raw))
+    assert request.subject == 1 and request.rule.domain == 2
+    assert request.rule.detail_fields() == (1, NEARBY_RESTAURANT, NEARBY_ATTRACTION)
+    assert len(unpack_record(request.links, PROPERTY_CHAIN)) == 5
+    assert tuple(left for _, left, _ in request.layout) == (0, *(right for _, _, right in request.layout[:-1]))
+    assert request.layout[-1][-1] == len(raw)
+    assert _calculate(graph, request, None, 20)[2] == (
+        facts[1, 1][1], directory[1, NEARBY_RESTAURANT].key, directory[1, NEARBY_ATTRACTION].key)
+    carried = graph.match(_units(raw.removeprefix("甲酒店")))
+    assert carried.needs_previous() and carried.subject == 0
+    assert _calculate(graph, carried, None, 20) is None
+    for invalid in ("甲酒店评分多少、景点", raw + "呀", raw + "、景点", "甲酒店评分多少、乙餐馆"):
+        assert graph.match(_units(invalid)) is None
+    competing = property_clause_key(0, NEARBY_HOTEL, 0, ((PROPERTY, (_units("景点"),)),))
+    available = fields | {(0, NEARBY_HOTEL), (2, NEARBY_HOTEL)}
+    assert replace(graph, detail_availability=available, property_clauses=index_property_clauses(
+        (*clauses, competing), links, available)).match(_units(raw)) is None
+    duplicate = replace(graph, entities={**entities, 10: (3, _units("甲酒店"))})
+    assert duplicate.match(_units(raw)) is None
 
 
 def test_condition_joins_preserve_inclusive_endpoints_and_missing_values():
