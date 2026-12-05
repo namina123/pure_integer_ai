@@ -8,7 +8,7 @@ from pure_integer_ai.cognition.shared.selection_program import MAX_RESULTS
 from pure_integer_ai.cognition.shared.unicode_representation import validate_unicode_scalars
 from pure_integer_ai.cognition.understanding.query_open_roles import pack_record, unpack_record
 from pure_integer_ai.experiments.trained_selection_turns import (
-    ANCHOR_NAME, CLOSING, CONNECTOR, DOMAIN_NAME, MAX_LITERAL_WIDTH, MEMBER, OPENING, REQUEST_CUE,
+    ANCHOR_NAME, CLOSING, CONNECTOR, DOMAIN_NAME, MAX_LITERAL_WIDTH, MAX_TURN_PARTS, MEMBER, OPENING, REQUEST_CUE,
 )
 from pure_integer_ai.storage.integer_codec import encode_integer_tuple
 
@@ -16,6 +16,7 @@ from pure_integer_ai.storage.integer_codec import encode_integer_tuple
 DETAIL_TURN, DIRECTORY_VALUE, REFERENCE, PROPERTY, QUESTION, VICINITY = range(93425, 93431)
 DETAIL_GROUP, DETAIL_JOIN = 93435, 93436
 NAMED_DETAIL, DISPLAYED_LIST = 93442, 93446
+COMPOUND_DETAIL = 93449
 MAX_DETAIL_FIELDS = 4
 ADDRESS, TELEPHONE, HOURS, HOTEL_TYPE, DISHES, NEARBY_ATTRACTION, NEARBY_HOTEL, NEARBY_RESTAURANT, DURATION, SUBWAY = range(5, 15)
 TEXT, IDENTIFIER, WORD_LIST, ENTITY_LIST = range(1, 5)
@@ -46,15 +47,39 @@ def named_detail_key(domain, fields, parts):
                        *(pack_record(MEMBER, (role,), *words) for role, words in parts))
 
 
+def compound_detail_key(domain, fields, parts):
+    """保存同对象的并列目录义务及具名、回指或省略的角色位置。"""
+    return pack_record(COMPOUND_DETAIL, (domain, *fields),
+                       *(pack_record(MEMBER, (role,), *words) for role, words in parts))
+
+
 def named_detail_scope(roles, fields, property_roles=(PROPERTY,)):
-    """每个列表字段由本分句或相邻同类列表的共享邻接词授权。"""
+    """具名来源必须在首个字段分句中完整出现。"""
+    return (roles.count(ANCHOR_NAME) == 1
+            and ANCHOR_NAME in roles[:roles.index(DETAIL_JOIN) if DETAIL_JOIN in roles else len(roles)]
+            and _list_clauses(roles, fields, property_roles))
+
+
+def compound_detail_scope(roles, fields, domain, property_roles=(PROPERTY,)):
+    """核对唯一来源角色、领域约束及各列表分句的邻接作用域。"""
+    source_roles = sum(roles.count(role) for role in (ANCHOR_NAME, DOMAIN_NAME, REFERENCE))
+    if (source_roles > 1 or bool(domain) != (ANCHOR_NAME in roles or DOMAIN_NAME in roles)
+            or not 2 <= len(fields) <= MAX_DETAIL_FIELDS or len(set(fields)) != len(fields)
+            or not any(field in TARGET_DOMAINS for field in fields)):
+        return False
+    if ANCHOR_NAME in roles:
+        return named_detail_scope(roles, fields, property_roles)
+    return _list_clauses(roles, fields, property_roles)
+
+
+def _list_clauses(roles, fields, property_roles):
+    """列表由本分句或紧邻列表的邻接词授权，各分句恰有一个字段。"""
     clauses, start = [], 0
     for index, role in enumerate((*roles, DETAIL_JOIN)):
         if role == DETAIL_JOIN:
             clauses.append(roles[start:index])
             start = index + 1
-    if (len(clauses) != len(fields) or roles.count(ANCHOR_NAME) != 1 or ANCHOR_NAME not in clauses[0]
-            or any(sum(role in property_roles for role in clause) != 1 for clause in clauses)):
+    if len(clauses) != len(fields) or any(sum(role in property_roles for role in clause) != 1 for clause in clauses):
         return False
     nearby = False
     for clause, field in zip(clauses, fields, strict=True):
@@ -78,12 +103,14 @@ def read_detail_turn(key, available):
     """读取原有单字段布局或带显式连接的多字段布局。"""
     group = key[:1] == (DETAIL_GROUP,)
     named = key[:1] == (NAMED_DETAIL,)
-    (domain, *fields), *members = unpack_record(key, NAMED_DETAIL if named else DETAIL_GROUP if group else DETAIL_TURN)
-    roles_allowed = DETAIL_ROLES | {DETAIL_JOIN} if group or named else DETAIL_ROLES
+    compound = key[:1] == (COMPOUND_DETAIL,)
+    tag = key[0] if group or named or compound else DETAIL_TURN
+    (domain, *fields), *members = unpack_record(key, tag)
+    roles_allowed = DETAIL_ROLES | {DETAIL_JOIN} if group or named or compound else DETAIL_ROLES
     parts = []
     for member in members:
         (role,), *words = unpack_record(member, MEMBER)
-        if named and role == ANCHOR_NAME and not words:
+        if (named or compound) and role == ANCHOR_NAME and not words:
             parts.append((role, ()))
             continue
         if (role not in roles_allowed or not words or words != sorted(set(words))
@@ -99,10 +126,12 @@ def read_detail_turn(key, available):
     if named:
         valid_fields = (domain > 0 and 1 <= len(fields) <= MAX_DETAIL_FIELDS and len(set(fields)) == len(fields)
                         and bool(set(fields).intersection(TARGET_DOMAINS)) and named_detail_scope(roles, fields))
+    if compound:
+        valid_fields = len(parts) <= MAX_TURN_PARTS and compound_detail_scope(roles, fields, domain)
     if (not valid_fields or any((domain, field) not in available for field in fields)
             or roles.count(PROPERTY) != len(fields)
             or (group and VICINITY in roles)
-            or roles.count(DOMAIN_NAME) != (bool(domain) and not named)
+            or (not compound and roles.count(DOMAIN_NAME) != (bool(domain) and not named))
             or roles.count(REFERENCE) + roles.count(DOMAIN_NAME) > 1
             or sum(max(map(len, words), default=0) for _, words in parts) > MAX_LITERAL_WIDTH):
         raise ValueError("续问缺少独立属性或合法作用域")

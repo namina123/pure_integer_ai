@@ -18,8 +18,9 @@ from pure_integer_ai.experiments import trained_selection_graph
 from pure_integer_ai.experiments.trained_dialogue_memory_graph import TrainedDialogueMemoryGraph
 from pure_integer_ai.experiments.trained_response_delivery import record_generic_response_delivery
 from pure_integer_ai.experiments.trained_selection_details import (
-    ADDRESS, DETAIL_JOIN, DIRECTORY_VALUE, ENTITY_LIST, IDENTIFIER, NEARBY_RESTAURANT, PROPERTY, TELEPHONE, VICINITY,
-    detail_group_key, index_detail_turns, named_detail_key, read_directory_value,
+    ADDRESS, DETAIL_JOIN, DIRECTORY_VALUE, ENTITY_LIST, IDENTIFIER, NEARBY_RESTAURANT, PROPERTY, REFERENCE,
+    TELEPHONE, VICINITY, compound_detail_key, detail_group_key, index_detail_turns, named_detail_key,
+    read_detail_turn, read_directory_value,
 )
 from pure_integer_ai.experiments.trained_selection_condition_groups import (
     condition_binding_key, condition_group_key, read_condition_bindings, relation_digest,
@@ -461,3 +462,47 @@ def test_displayed_selection_reopens_only_visible_ordered_members_and_revises_wi
     with TrainedDialogueMemoryGraph(path, input_projector=projector) as memory:
         _, prior = _selection_turn(graph, memory, "改成评分4.2分以下。", "结果 餐3、餐5", resume=True)
         assert prior.selection.pool == members and prior.entities == (4, 2)
+
+    # 显式回指和省略对象共用前轮唯一展示对象，地址缺值保留在原位。
+    compound_fields = (ADDRESS, NEARBY_RESTAURANT)
+    tail = (
+        (PROPERTY, (_units("地址"),)), (DETAIL_JOIN, (_units("？"),)),
+        (VICINITY, (_units("附近"),)), (PROPERTY, (_units("餐馆"),)), (CLOSING, (_units("？"),)),
+    )
+    available |= frozenset((scope, field) for scope in (0, 2) for field in compound_fields)
+    compound = (
+        compound_detail_key(0, compound_fields, tail),
+        compound_detail_key(0, compound_fields, ((REFERENCE, (_units("这家"),)), *tail)),
+        compound_detail_key(2, compound_fields, ((DOMAIN_NAME, (_units("这家酒店"),)), *tail)),
+    )
+    bad = compound_detail_key(2, compound_fields, ((REFERENCE, (_units("这家"),)), *tail))
+    with pytest.raises(ValueError, match="作用域"):
+        read_detail_turn(bad, available)
+    hotel_fact = pack_record(FACT, (1, 1, 470, 1), source)
+    hotel_find = SelectionRule(FIND, 2, 1, 0, 0, (1,), (_units("找"), _units("的酒店。")))
+    graph = replace(graph, rules=(*graph.rules, hotel_find),
+                    forms={**graph.forms, (2, 1): (replace(forms[3, 1][0], domain=2),)},
+                    facts={**graph.facts, (1, 1): (470, hotel_fact)},
+                    postings={**graph.postings, (2, 1): ((470, 1),)},
+                    presentation={**graph.presentation, (DETAIL_FIELD_LABEL, ADDRESS): _units("地址："),
+                                  (DETAIL_UNKNOWN,): _units("暂无可靠信息")},
+                    detail_availability=available, compound_details=index_detail_turns(compound, available))
+    carried = "这家酒店地址？附近餐馆？"
+    for raw, domain in (("地址？附近餐馆？", 0), ("这家地址？附近餐馆？", 0), (carried, 2)):
+        query = graph.match(_units(raw))
+        assert query.subject == 0 and query.rule.domain == domain and query.needs_previous()
+        assert query.rule.detail_fields() == compound_fields and _calculate(graph, query, None, 50) is None
+        condition = (Condition(1, GE, 400),)
+        for delivery in (SimpleNamespace(selection=Selection(2, 2, condition), entities=(1, 2)),
+                         SimpleNamespace(selection=Selection(3, 1, condition), entities=(2,))):
+            assert _calculate(graph, query, delivery, 50) is None
+    assert graph.match(_units("这家酒店地址？餐馆？")) is None
+    path = tmp_path / "carried-list.sqlite3"
+    with TrainedDialogueMemoryGraph(path, input_projector=projector) as memory:
+        _selection_turn(graph, memory, "找评分4分以上的酒店。", "结果 甲酒店")
+        _selection_turn(graph, memory, carried, listed.replace("电话：010-123456", "地址：暂无可靠信息"),
+                        resume=True)
+    with TrainedDialogueMemoryGraph(path, input_projector=projector) as memory:
+        _, prior = _selection_turn(graph, memory, followup, "结果 餐4、餐2", resume=True)
+        assert tuple((row.source, row.field, row.members) for row in prior.lists) == (
+            (1, NEARBY_RESTAURANT, members),)

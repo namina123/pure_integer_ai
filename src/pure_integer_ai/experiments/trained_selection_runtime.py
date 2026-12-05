@@ -197,7 +197,7 @@ def previous_selection(graph, memory, current, *, for_displayed=False):
             or envelope[1:4] != (source.stable_key(), original.stable_key(),
                                 episode.intent_ref.value().stable_key())):
         return None
-    identity, observation, request, active, prior, entities, witnesses, _, *listed = unpack_record(envelope[-1], PROOF)
+    identity, observation, request, active, prior, entities, witnesses, reads, *listed = unpack_record(envelope[-1], PROOF)
     if identity != graph.identity or observation != original.stable_key():
         return None
     restored = _read_input(graph, memory, original)
@@ -205,28 +205,37 @@ def previous_selection(graph, memory, current, *, for_displayed=False):
     if (restored is None or restored[0].key() != request or unpack_record(envelope[4], 1) != adopted
             or not evidence_keys(restored[1]).issubset(adopted)):
         return None
-    rule = restored[0].rule
-    if restored[0].subject:
-        if not for_displayed:
-            return None
-        subject = restored[0].subject
+    prior_request = restored[0]
+    rule = prior_request.rule
+    subject = prior_request.subject
+    selection = None
+    if subject:
         if (rule.kind != DETAIL or prior or entities != (subject,)
                 or unpack_record(active, ACTIVE) != ((rule.domain, 1),)):
             return None
-        lists = _directory_lists(graph, subject, rule.detail_fields(), unpack_record(witnesses, FACT))
-        if listed != [pack_record(DISPLAYED_LIST, *(item.key() for item in lists))]:
+    else:
+        selection = _active_selection(graph, active, entities)
+        if selection is None:
             return None
-        return DeliveredSelection(None, (), delivery.stable_key(), restored[1], lists)
-    if listed:
-        return None
-    selection = _active_selection(graph, active, entities)
-    if selection is None:
-        return None
     if rule.kind == DETAIL and any(field in TARGET_DOMAINS for field in rule.detail_fields()):
-        if not for_displayed or len(entities) != 1:
+        if (not for_displayed or len(entities) != 1
+                or (not subject and (not prior or rule.domain not in (0, selection.domain)))):
             return None
-        lists = _directory_lists(graph, entities[0], rule.detail_fields(), unpack_record(witnesses, FACT))
+        if not subject and rule.slots:
+            before = previous_selection(graph, memory, original)
+            if (before is None or (before.delivery, before.selection, before.entities) != (prior, selection, entities)
+                    or set(adopted) != evidence_keys(restored[1]) | evidence_keys(before.inputs)):
+                return None
+        expected, cost = _detail_evidence(graph, entities[0], rule.detail_fields())
+        if not expected or reads != (cost,) or unpack_record(witnesses, FACT) != expected:
+            return None
+        lists = _directory_lists(graph, entities[0], rule.detail_fields(), expected)
+        proof = _list_proof(lists) if subject or rule.slots else ()
+        if tuple(listed) != proof:
+            return None
         return DeliveredSelection(None, (), delivery.stable_key(), restored[1], lists)
+    if subject or listed:
+        return None
     lists = ()
     if for_displayed and rule.kind in (FIND, REVISE, ORDER) and entities:
         source = selection.anchor or selection.pool_source
@@ -407,6 +416,11 @@ def _detail_group_surface(graph, entity, fields, witnesses, label_hash):
     return tuple(slots), "".join(map(chr, graph.presentation[DETAIL_FIELD_SEPARATOR,])).join(surfaces)
 
 
+def _list_proof(lists):
+    """以单一证明成员保存本轮实际交付的有序列表。"""
+    return (pack_record(DISPLAYED_LIST, *(item.key() for item in lists)),)
+
+
 def _response(graph, request, prior, observation, dependencies, budget):
     """在当前图取计算见证，按结果序生成 ResponsePlan 和交付证明。"""
     result = _calculate(graph, request, prior, budget)
@@ -415,10 +429,11 @@ def _response(graph, request, prior, observation, dependencies, budget):
     selection, entities, witnesses, reads = result
     rule = request.rule
     listed = ()
+    if rule.kind == DETAIL and (request.subject or (rule.slots and any(
+            field in TARGET_DOMAINS for field in rule.detail_fields()))):
+        listed = _list_proof(_directory_lists(graph, entities[0], rule.detail_fields(), witnesses))
     if selection is None:
         active = pack_record(ACTIVE, (rule.domain, 1))
-        lists = _directory_lists(graph, request.subject, rule.detail_fields(), witnesses)
-        listed = (pack_record(DISPLAYED_LIST, *(item.key() for item in lists)),)
     else:
         scope = (selection.anchor,) if selection.anchor else ()
         if selection.pool:

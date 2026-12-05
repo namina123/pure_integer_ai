@@ -16,7 +16,8 @@ from pure_integer_ai.cognition.shared.unicode_representation import validate_uni
 from pure_integer_ai.cognition.understanding.query_open_roles import pack_record, unpack_record
 from pure_integer_ai.experiments.trained_selection_condition_groups import read_condition_bindings
 from pure_integer_ai.experiments.trained_selection_details import (
-    MAX_DETAIL_FIELDS, NEARBY_FIELDS, PROPERTY, TARGET_DOMAINS, index_detail_turns, read_directory_value,
+    COMPOUND_DETAIL, MAX_DETAIL_FIELDS, NEARBY_FIELDS, PROPERTY, TARGET_DOMAINS, index_detail_turns,
+    read_directory_value,
 )
 from pure_integer_ai.experiments.trained_selection_turns import (
     ANCHOR_NAME, DISPLAYED_REFERENCE, DISPLAYED_SCOPE, DISPLAYED_TURN, LEADING_CLAUSE, MAX_LITERAL_WIDTH,
@@ -32,7 +33,7 @@ LINKS = 93412
 REQUIRED_TABLES = ("form", "rule", "entity", "fact", "presentation")
 OPTIONAL_TABLES = ("links", "turns", "directory", "detail_turn",
                    "typed_value", "typed_fact", "typed_form", "typed_alias", "nearby_turn", "displayed_turn",
-                   "condition_group", "condition_binding")
+                   "condition_group", "condition_binding", "compound_detail")
 MAX_INPUT = 256
 MAX_VISITS = 4096
 INTRO, SEPARATOR, EMPTY, DETAIL_INTRO, DETAIL_PARTIAL = range(1, 6)
@@ -194,6 +195,7 @@ class TrainedSelectionGraph:
     nearby_turns: tuple = ()
     displayed_turns: tuple = ()
     condition_turns: tuple = ()
+    compound_details: dict = field(default_factory=dict)
     _all_turns: tuple = field(init=False, repr=False, compare=False)
     _turn_starts: tuple = field(init=False, repr=False, compare=False)
     _condition_starts: tuple = field(init=False, repr=False, compare=False)
@@ -206,7 +208,8 @@ class TrainedSelectionGraph:
         """从图内的角色和词形派生布局起点、字段位置和必要字段。"""
         all_turns = self.turns + self.nearby_turns + self.displayed_turns
         names, widths = defaultdict(list), defaultdict(set)
-        if self.nearby_turns or any(role == ANCHOR_NAME for items in self.detail_turns.values()
+        if self.nearby_turns or any(role == ANCHOR_NAME for items in
+                                    chain(self.detail_turns.values(), self.compound_details.values())
                                     for _, _, parts, _ in items for role, _ in parts):
             for node, (_, name) in sorted(self.entities.items()):
                 names[name].append(node)
@@ -271,6 +274,12 @@ class TrainedSelectionGraph:
             priority = 2 + int(parts[0][0] == LEADING_CLAUSE or parts[-1][0] == TRAILING_CLAUSE)
             yield SelectionRule(FIND, domain, limit, 0, 0, (), ()), parts, identity, priority, tuple(source)
 
+    def _detail_candidates(self, units, index):
+        """只展开首词或完整来源名可起始的属性布局。"""
+        named = index.get(0, ()) if units[:1] in self._anchor_widths else ()
+        for rule, parts, identity in _detail_candidates(chain(index.get(units[0], ()), named)):
+            yield rule, parts, identity, 1, ()
+
     def match(self, units):
         """按完整有序跨度匹配，语义不同的候选竞争时维持未决。"""
         if not 1 <= len(units) <= MAX_INPUT:
@@ -278,16 +287,16 @@ class TrainedSelectionGraph:
         exact = ((rule, tuple((gap,) for gap in rule.gaps), ()) for rule in self.rules)
         legacy = ((rule, tuple(_gap_parts(rule.slots, alternatives)), identity, int(bool(identity)), ())
                   for rule, alternatives, identity in chain(exact, self.composed))
-        details_at_start = self.detail_turns.get(units[0], ())
-        named_at_start = self.detail_turns.get(0, ()) if units[:1] in self._anchor_widths else ()
-        details = ((rule, parts, identity, 1, ()) for rule, parts, identity in
-                   _detail_candidates(chain(details_at_start, named_at_start)))
+        details = self._detail_candidates(units, self.detail_turns)
         trained = self._find_candidates(units, self._all_turns, self._turn_starts)
         request, remaining = self._match_candidates(units, chain(legacy, trained, details), MAX_VISITS)
-        if request is not None or not remaining or not self.condition_turns:
+        if request is not None or not remaining:
             return request
-        derived = self._find_candidates(units, self.condition_turns, self._condition_starts)
-        request, _ = self._match_candidates(units, derived, remaining)
+        if self.condition_turns:
+            derived = self._find_candidates(units, self.condition_turns, self._condition_starts)
+            request, remaining = self._match_candidates(units, derived, remaining)
+        if request is None and remaining and self.compound_details:
+            request, _ = self._match_candidates(units, self._detail_candidates(units, self.compound_details), remaining)
         return request
 
     def _match_candidates(self, units, candidates, remaining):
@@ -469,7 +478,13 @@ def read_selection_graph(path):
         raise ValueError("目录属性缺少输出词形")
     available = {(entities[entity][0], detail_field) for entity, detail_field in chain(facts, directory)}
     available.update((0, detail_field) for _, detail_field in tuple(available))
-    detail_turns = index_detail_turns(records.get("detail_turn", ()), available)
+    detail_keys = records.get("detail_turn", ())
+    compound_keys = records.get("compound_detail", ())
+    if any(key[:1] == (COMPOUND_DETAIL,) for key in detail_keys) or any(
+            key[:1] != (COMPOUND_DETAIL,) for key in compound_keys):
+        raise ValueError("并列目录布局必须按类型分表")
+    detail_turns = index_detail_turns(detail_keys, available)
+    compound_details = index_detail_turns(compound_keys, available)
     nearby_keys = records.get("nearby_turn", ())
     if any(key[:1] != (NEARBY_TURN,) for key in nearby_keys):
         raise ValueError("邻接筛选表包含其他义务")
@@ -488,7 +503,8 @@ def read_selection_graph(path):
     condition_turns = read_condition_bindings(tuple(zip(base_keys, base_turns, strict=True)),
                                               records.get("condition_group", ()),
                                               records.get("condition_binding", ()), forms, postings)
-    group_fields = {field for entries in detail_turns.values() for _, fields, _, _ in entries
+    group_fields = {field for entries in chain(detail_turns.values(), compound_details.values())
+                    for _, fields, _, _ in entries
                     if isinstance(fields, tuple) for field in fields}
     if group_fields and not ({(DETAIL_UNKNOWN,), (DETAIL_FIELD_SEPARATOR,)}
                              | {(DETAIL_FIELD_LABEL, field) for field in group_fields}) <= presentation.keys():
@@ -496,4 +512,5 @@ def read_selection_graph(path):
     return TrainedSelectionGraph(identity, dict(forms), rules, entities, facts,
                                  {key: tuple(sorted(rows)) for key, rows in postings.items()},
                                  presentation, composed, turns, directory, detail_turns, typed_witnesses,
-                                 frozenset(available), nearby_turns, displayed_turns, condition_turns)
+                                 frozenset(available), nearby_turns, displayed_turns, condition_turns,
+                                 compound_details)
