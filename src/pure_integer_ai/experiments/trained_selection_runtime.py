@@ -29,7 +29,7 @@ from pure_integer_ai.experiments.trained_property_repair import evidence_keys, r
 from pure_integer_ai.experiments.trained_response_delivery import (
     DELIVERY_PROOF_IDENTITY, GenericResponseGeneration, read_delivery_proof,
 )
-from pure_integer_ai.experiments.trained_selection_details import TARGET_DOMAINS
+from pure_integer_ai.experiments.trained_selection_details import NEARBY_FIELDS, TARGET_DOMAINS
 from pure_integer_ai.experiments.trained_selection_graph import (
     DETAIL_FIELD_LABEL, DETAIL_FIELD_SEPARATOR, DETAIL_INTRO, DETAIL_PARTIAL, DETAIL_UNKNOWN, EMPTY, FACT, INTRO,
     SEPARATOR,
@@ -156,19 +156,64 @@ def previous_selection(graph, memory, current):
     rule = restored[0].rule
     if rule.kind == DETAIL and any(field in TARGET_DOMAINS for field in rule.detail_fields()):
         return None
-    (domain, limit), *conditions = unpack_record(active, ACTIVE)
-    selection = Selection(domain, limit, tuple(Condition(*row) for row in conditions))
+    (domain, limit, *scope), *conditions = unpack_record(active, ACTIVE)
+    if len(scope) > 1 or (scope and not scope[0]):
+        return None
+    selection = Selection(domain, limit, tuple(Condition(*row) for row in conditions), *scope)
+    if selection.anchor:
+        edge = graph.directory.get((selection.anchor, NEARBY_FIELDS.get(domain)))
+        if edge is None or any(entity not in edge.targets for entity in entities):
+            return None
     if (len(set(entities)) != len(entities) or len(entities) > selection.limit
             or any(graph.entities.get(entity, (0,))[0] != domain for entity in entities)):
         return None
     return DeliveredSelection(selection, entities, delivery.stable_key(), restored[1])
 
 
+def _nearby_selection(graph, request, prior):
+    """当前请求必须显式授权关系，来源只取具名节点或紧邻唯一对象。"""
+    domain, anchor = request.nearby
+    if not anchor:
+        if prior is None or len(prior.entities) != 1:
+            return None
+        anchor, = prior.entities
+    if domain and graph.entities[anchor][0] != domain:
+        return None
+    rule = request.rule
+    return Selection(rule.domain, rule.limit, request.conditions, anchor)
+
+
+def _matches_neighbor(graph, entity, condition):
+    """只读当前邻接成员的已证坐标，复用条件区间判定。"""
+    if condition.operation >= CATEGORY:
+        return (entity, condition.field, condition.lower) in graph.typed_witnesses
+    fact = graph.facts.get((entity, condition.field))
+    return fact is not None and bool(condition.postings(((fact[0], entity),)))
+
+
+def _nearby_matches(graph, selection, budget):
+    """以目录的完整邻接成员原序核对条件，展示上限后置。"""
+    edge = graph.directory.get((selection.anchor, NEARBY_FIELDS[selection.domain]))
+    if edge is None:
+        return None
+    reads = 1 + len(edge.targets) * (1 + len(selection.conditions))
+    if reads > budget:
+        return None
+    entities = tuple(node for node in edge.targets if node and all(
+        _matches_neighbor(graph, node, condition) for condition in selection.conditions))
+    if not entities and 0 in edge.targets:
+        return None
+    return entities[:selection.limit], reads, edge.key
+
+
 def _calculate(graph, request, prior, budget):
     """执行本轮义务。修订重新查询原域，排序和追问只取前次交付对象。"""
     rule = request.rule
     if rule.kind == FIND:
-        selection = Selection(rule.domain, rule.limit, request.conditions)
+        selection = (_nearby_selection(graph, request, prior) if request.nearby
+                     else Selection(rule.domain, rule.limit, request.conditions))
+        if selection is None:
+            return None
     elif prior is None:
         return None
     elif rule.kind == REVISE:
@@ -178,7 +223,14 @@ def _calculate(graph, request, prior, budget):
     else:
         selection = prior.selection
 
-    if rule.kind in (FIND, REVISE):
+    relation = ()
+    if rule.kind in (FIND, REVISE) and selection.anchor:
+        result = _nearby_matches(graph, selection, budget)
+        if result is None:
+            return None
+        entities, reads, edge = result
+        relation = (edge,)
+    elif rule.kind in (FIND, REVISE):
         result = intersect_conditions(selection, graph.postings, budget)
         if result is None:
             return None
@@ -205,8 +257,9 @@ def _calculate(graph, request, prior, budget):
     reads += len(entities) * (len(coordinates) + 1)
     if reads > budget:
         return None
-    witnesses = tuple(graph.typed_witnesses[entity, field, value] if value else graph.facts[entity, field][1]
-                      for entity in entities for field, value in coordinates)
+    witnesses = relation + tuple(
+        graph.typed_witnesses[entity, field, value] if value else graph.facts[entity, field][1]
+        for entity in entities for field, value in coordinates)
     return selection, entities, witnesses, reads
 
 
@@ -268,7 +321,9 @@ def _response(graph, request, prior, observation, dependencies, budget):
         return None
     selection, entities, witnesses, reads = result
     rule = request.rule
-    active = pack_record(ACTIVE, (selection.domain, selection.limit), *(item.key() for item in selection.conditions))
+    scope = (selection.anchor,) if selection.anchor else ()
+    active = pack_record(ACTIVE, (selection.domain, selection.limit, *scope),
+                         *(item.key() for item in selection.conditions))
     link = () if prior is None else prior.delivery
     proof = pack_record(PROOF, graph.identity, observation.stable_key(), request.key(),
                         active, link, entities, pack_record(FACT, *witnesses), (reads,))
@@ -322,7 +377,7 @@ def _current_response(graph, memory, observation, budget):
     if current is None:
         return None
     request, active = current
-    prior = previous_selection(graph, memory, observation) if request.rule.kind != FIND else None
+    prior = previous_selection(graph, memory, observation) if request.needs_previous() else None
     dependencies = evidence_keys(active)
     if prior is not None:
         dependencies.update(evidence_keys(prior.inputs))

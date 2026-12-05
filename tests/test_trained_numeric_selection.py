@@ -18,7 +18,7 @@ from pure_integer_ai.experiments import trained_selection_graph
 from pure_integer_ai.experiments.trained_dialogue_memory_graph import TrainedDialogueMemoryGraph
 from pure_integer_ai.experiments.trained_response_delivery import record_generic_response_delivery
 from pure_integer_ai.experiments.trained_selection_details import (
-    ADDRESS, DETAIL_JOIN, DIRECTORY_VALUE, IDENTIFIER, PROPERTY, TELEPHONE,
+    ADDRESS, DETAIL_JOIN, DIRECTORY_VALUE, ENTITY_LIST, IDENTIFIER, NEARBY_RESTAURANT, PROPERTY, TELEPHONE,
     detail_group_key, index_detail_turns, read_directory_value,
 )
 from pure_integer_ai.experiments.trained_selection_graph import (
@@ -30,7 +30,8 @@ from pure_integer_ai.experiments.trained_selection_runtime import (
     selection_hypothesis,
 )
 from pure_integer_ai.experiments.trained_selection_turns import (
-    CLOSING, CONNECTOR, DOMAIN_NAME, LEADING_CLAUSE, OPENING, REQUEST_CUE, TRAILING_CLAUSE, read_turn, turn_key,
+    ANCHOR_NAME, ANCHOR_REFERENCE, CLOSING, CONNECTOR, DOMAIN_NAME, LEADING_CLAUSE, NEARBY_CUE, OPENING,
+    REQUEST_CUE, TRAILING_CLAUSE, nearby_turn_key, read_turn, turn_key,
 )
 from pure_integer_ai.experiments.trained_selection_values import (
     FACILITIES, TYPED_ALIAS, TYPED_FACT, TYPED_FORM, TYPED_VALUE, read_typed_forms, read_typed_values,
@@ -203,8 +204,11 @@ def test_turn_start_index_keeps_optional_opening_and_competing_numeric_reads(mon
     control = OPENING, (_units("再问一下，"),)
     unrelated = tuple(read_turn(turn_key(1, 1, (control, *core, (CLOSING, ((mark,),)))),
                                 forms, postings) for mark in range(65, 81))
+    absent_suffix = tuple(read_turn(turn_key(1, 1, (*core, (CLOSING, ((mark,),)))),
+                                    forms, postings) for mark in range(65, 81))
     supported = read_turn(turn_key(1, 1, (greeting, *core)), forms, postings)
-    graph = TrainedSelectionGraph((), forms, (), {}, {}, postings, {}, turns=(*unrelated, supported))
+    graph = TrainedSelectionGraph((), forms, (), {}, {}, postings, {},
+                                  turns=(*unrelated, *absent_suffix, supported))
     monkeypatch.setattr(trained_selection_graph, "MAX_VISITS", 12)
 
     bare = _units("4.5分以上的景点请推荐")
@@ -260,6 +264,49 @@ def test_mixed_turn_preserves_membership_order_and_skips_impossible_layouts(monk
     assert result[0].revise(Condition(field, MEMBER_OF, 1)) is None
     assert result[0].revise(Condition(1, GE, 480)).conditions[1:] == request.conditions[1:]
     assert graph.match(_units("找评分4分以上和设施甲有设施乙酒店")) is None
+
+
+def test_nearby_uses_full_ordered_relation_and_keeps_revision_inside_it():
+    """邻接筛选先查完整边，保留原序并拒绝缺失或竞争的来源。"""
+    source = (7,) * 32
+    entities = {1: (2, _units("甲酒店")), **{node: (3, (20000 + node,)) for node in range(2, 13)}}
+    scores = {2: 500, 3: 480, 4: 490, **dict.fromkeys(range(5, 13), 300)}
+    facts = {(node, 1): (value, pack_record(FACT, (node, 1, value, node), source))
+             for node, value in scores.items()}
+    postings = {(3, 1): tuple(sorted((value, node) for node, value in scores.items()))}
+    forms = {(3, 1): (ConditionForm(3, 1, GE, _units("评分"), (), _units("分以上")),)}
+    tail = ((NEARBY_CUE, (_units("附近"),)), (REQUEST_CUE, (_units("找"),)), (1, ()),
+            (DOMAIN_NAME, (_units("的餐馆"),)))
+    named = nearby_turn_key(3, 2, 0, ((ANCHOR_NAME, ()), *tail))
+    reference = nearby_turn_key(3, 2, 2, ((ANCHOR_REFERENCE, (_units("这家酒店"),)), *tail))
+    edge = pack_record(DIRECTORY_VALUE, (1, NEARBY_RESTAURANT, ENTITY_LIST, 1),
+                       source, (*range(5, 13), 4, 3))
+    directory = dict((read_directory_value(edge, entities),))
+    graph = TrainedSelectionGraph(source, forms, (), entities, facts, postings, {}, directory=directory,
+                                  nearby_turns=tuple(read_turn(key, forms, postings) for key in (named, reference)))
+    query = graph.match(_units("甲酒店附近找评分4分以上的餐馆"))
+    selection, objects, evidence, reads = _calculate(graph, query, None, 30)
+    assert query.nearby == (0, 1) and not query.needs_previous()
+    assert selection.anchor == 1 and objects == (4, 3)
+    assert evidence == (edge, facts[4, 1][1], facts[3, 1][1]) and reads == 25
+    assert _calculate(graph, query, None, reads - 1) is None
+    mention = graph.match(_units("这家酒店附近找评分4分以上的餐馆"))
+    assert mention.needs_previous() and mention.nearby == (2, 0)
+    assert _calculate(graph, mention, SimpleNamespace(entities=(1,)), 30)[1] == objects
+    for previous in (None, SimpleNamespace(entities=(1, 2)), SimpleNamespace(entities=(2,))):
+        assert _calculate(graph, mention, previous, 30) is None
+    assert graph.match(_units("「甲酒店附近找评分4分以上的餐馆」")) is None
+    duplicate = replace(graph, entities={**entities, 20: (1, _units("甲酒店"))})
+    assert duplicate.match(_units("甲酒店附近找评分4分以上的餐馆")) is None
+    revision = SimpleNamespace(rule=SelectionRule(REVISE, 0, 0, 0, 0, (1,), ((), ())),
+                               conditions=(Condition(1, GE, 490),))
+    prior = SimpleNamespace(selection=selection, entities=objects)
+    revised = _calculate(graph, revision, prior, 30)
+    assert revised[0].anchor == 1 and revised[1] == (4,)
+    assert _calculate(replace(graph, directory={}), query, None, 30) is None
+    incomplete = pack_record(DIRECTORY_VALUE, (1, NEARBY_RESTAURANT, ENTITY_LIST, 1), source, (0, 5))
+    graph = replace(graph, directory=dict((read_directory_value(incomplete, entities),)))
+    assert _calculate(graph, query, None, 30) is None
 
 
 def test_delivery_reopens_same_task_with_original_user_evidence(tmp_path):

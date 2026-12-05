@@ -15,10 +15,11 @@ from pure_integer_ai.cognition.shared.selection_program import (
 from pure_integer_ai.cognition.shared.unicode_representation import validate_unicode_scalars
 from pure_integer_ai.cognition.understanding.query_open_roles import pack_record, unpack_record
 from pure_integer_ai.experiments.trained_selection_details import (
-    MAX_DETAIL_FIELDS, PROPERTY, TARGET_DOMAINS, index_detail_turns, read_directory_value,
+    MAX_DETAIL_FIELDS, NEARBY_FIELDS, PROPERTY, TARGET_DOMAINS, index_detail_turns, read_directory_value,
 )
 from pure_integer_ai.experiments.trained_selection_turns import (
-    LEADING_CLAUSE, MAX_LITERAL_WIDTH, SURFACE_ROLES, TRAILING_CLAUSE, index_turn_starts, read_turn, starting_turns,
+    ANCHOR_NAME, LEADING_CLAUSE, MAX_LITERAL_WIDTH, NEARBY_ROLES, NEARBY_SCOPE, NEARBY_TURN, SURFACE_ROLES,
+    TRAILING_CLAUSE, TURN, index_turn_starts, read_turn, starting_turns,
 )
 from pure_integer_ai.experiments.trained_selection_values import read_typed_forms, read_typed_values
 from pure_integer_ai.storage.integer_codec import decode_integer_tuple, encode_integer_tuple
@@ -28,7 +29,7 @@ GRAPH, FORM, RULE, REQUEST, LAYOUT, ENTITY, FACT, PRESENTATION = range(93400, 93
 LINKS = 93412
 REQUIRED_TABLES = ("form", "rule", "entity", "fact", "presentation")
 OPTIONAL_TABLES = ("links", "turns", "directory", "detail_turn",
-                   "typed_value", "typed_fact", "typed_form", "typed_alias")
+                   "typed_value", "typed_fact", "typed_form", "typed_alias", "nearby_turn")
 MAX_INPUT = 256
 MAX_VISITS = 4096
 INTRO, SEPARATOR, EMPTY, DETAIL_INTRO, DETAIL_PARTIAL = range(1, 6)
@@ -150,12 +151,18 @@ class SelectionRequest:
     conditions: tuple
     layout: tuple
     links: tuple = ()
+    nearby: tuple = ()
+
+    def needs_previous(self):
+        """已具名的周边筛选和独立筛选以当前轮为起点。"""
+        return self.rule.kind != FIND or bool(self.nearby and not self.nearby[1])
 
     def key(self):
         """保留同一次读法全部条件和值位置。"""
         return pack_record(REQUEST, self.rule.key(),
                            pack_record(REQUEST, *(condition.key() for condition in self.conditions)),
-                           pack_record(LAYOUT, *self.layout), *((self.links,) if self.links else ()))
+                           pack_record(LAYOUT, *self.layout), *((self.links,) if self.links else ()),
+                           *((pack_record(NEARBY_SCOPE, self.nearby),) if self.nearby else ()))
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,70 +182,107 @@ class TrainedSelectionGraph:
     detail_turns: dict = field(default_factory=dict)
     typed_witnesses: dict = field(default_factory=dict)
     detail_availability: frozenset = frozenset()
+    nearby_turns: tuple = ()
+    _all_turns: tuple = field(init=False, repr=False, compare=False)
     _turn_starts: tuple = field(init=False, repr=False, compare=False)
     _forms_by_first: dict = field(init=False, repr=False, compare=False)
     _turn_requirements: dict = field(init=False, repr=False, compare=False)
+    _anchor_names: dict = field(init=False, repr=False, compare=False)
+    _anchor_widths: dict = field(init=False, repr=False, compare=False)
 
     def __post_init__(self):
         """从图内的角色和词形派生布局起点、字段位置和必要字段。"""
-        object.__setattr__(self, "_turn_starts", index_turn_starts(self.turns, self.forms))
+        all_turns = self.turns + self.nearby_turns
+        names, widths = defaultdict(list), defaultdict(set)
+        if self.nearby_turns:
+            for node, (_, name) in sorted(self.entities.items()):
+                names[name].append(node)
+                widths[name[:1]].add(len(name))
+        object.__setattr__(self, "_anchor_names", dict(names))
+        object.__setattr__(self, "_anchor_widths", {key: tuple(sorted(sizes)) for key, sizes in widths.items()})
+        object.__setattr__(self, "_all_turns", all_turns)
+        object.__setattr__(self, "_turn_starts", index_turn_starts(all_turns, self.forms, tuple(sorted(widths))))
         indexed = defaultdict(list)
         for (domain, field_id), group in self.forms.items():
             for form in group:
                 for word in form.starts():
                     indexed[domain, field_id, word[0]].append(form)
         object.__setattr__(self, "_forms_by_first", dict(indexed))
-        requirements = {identity: tuple(sorted({role for role, words in parts if not words}))
-                        for _, _, parts, identity in self.turns}
+        requirements = {
+            identity: (
+                tuple(sorted({role for role, words in parts if not words and role != ANCHOR_NAME})),
+                tuple(dict.fromkeys(words for _, words in parts if words and words[0])),
+            )
+            for _, _, parts, identity, *_ in all_turns
+        }
         object.__setattr__(self, "_turn_requirements", requirements)
 
     def _viable_turns(self, units):
-        """预查必需字段的完整跨度。续接成员必须至少有一个同字段起始成员。"""
-        available = {}
-        for turn in starting_turns(self.turns, self._turn_starts, units):
+        """预查必需的字段和字面跨度，允许整轮解析继续裁决次序与竞争。"""
+        available, surfaces, spans = {}, {}, {}
+        for turn in starting_turns(self._all_turns, self._turn_starts, units):
             domain = turn[0]
-            for role in self._turn_requirements[turn[-1]]:
-                scope = domain, role
-                if scope not in available:
-                    available[scope] = any(
-                        form.matches(units, start)
-                        for start, first in enumerate(units)
-                        for form in self._forms_by_first.get((domain, role, first), ())
-                    )
-                if not available[scope]:
+            fields, literals = self._turn_requirements[turn[3]]
+            for words in literals:
+                if words not in surfaces:
+                    surfaces[words] = False
+                    for word in words:
+                        width = len(word)
+                        if width not in spans:
+                            spans[width] = {units[start:start + width] for start in range(len(units) - width + 1)}
+                        if word in spans[width]:
+                            surfaces[words] = True
+                            break
+                if not surfaces[words]:
                     break
             else:
-                yield turn
+                if all(self._has_field_span(units, domain, role, available) for role in fields):
+                    yield turn
+
+    def _has_field_span(self, units, domain, role, available):
+        """续接成员必须至少有一个同字段起始成员。"""
+        scope = domain, role
+        if scope not in available:
+            available[scope] = any(
+                form.matches(units, start)
+                for start, first in enumerate(units)
+                for form in self._forms_by_first.get((domain, role, first), ())
+            )
+        return available[scope]
+
+    def _find_candidates(self, units):
+        """投影独立或邻接筛选，来源域只由后者携带。"""
+        for domain, limit, parts, identity, *source in self._viable_turns(units):
+            priority = 2 + int(parts[0][0] == LEADING_CLAUSE or parts[-1][0] == TRAILING_CLAUSE)
+            yield SelectionRule(FIND, domain, limit, 0, 0, (), ()), parts, identity, priority, tuple(source)
 
     def match(self, units):
         """按完整有序跨度匹配，语义不同的候选竞争时维持未决。"""
         if not 1 <= len(units) <= MAX_INPUT:
             return None
         exact = ((rule, tuple((gap,) for gap in rule.gaps), ()) for rule in self.rules)
-        legacy = ((rule, tuple(_gap_parts(rule.slots, alternatives)), identity, int(bool(identity)))
+        legacy = ((rule, tuple(_gap_parts(rule.slots, alternatives)), identity, int(bool(identity)), ())
                   for rule, alternatives, identity in chain(exact, self.composed))
-        turns = ((SelectionRule(FIND, domain, limit, 0, 0, (), ()), parts, identity,
-                  2 + int(parts[0][0] == LEADING_CLAUSE or parts[-1][0] == TRAILING_CLAUSE))
-                 for domain, limit, parts, identity in self._viable_turns(units))
-        details = ((rule, parts, identity, 1)
+        details = ((rule, parts, identity, 1, ())
                    for rule, parts, identity in _detail_candidates(self.detail_turns.get(units[0], ())))
         visits = 0
         matches = {}
-        for rule, parts, identity, priority in chain(legacy, turns, details):
-            stack = [(0, 0, (), ())]
+        for rule, parts, identity, priority, scope in chain(legacy, self._find_candidates(units), details):
+            stack = [(0, 0, (), (), 0)]
             while stack:
                 visits += 1
                 if visits > MAX_VISITS:
                     return None
-                index, start, conditions, layout = stack.pop()
+                index, start, conditions, layout, anchor = stack.pop()
                 if index == len(parts):
                     if start == len(units):
                         concrete = _bound_rule(rule, units, layout) if identity else rule
                         if concrete is None:
                             continue
-                        request = SelectionRequest(concrete, conditions, layout, identity)
+                        nearby = (*scope, anchor) if scope else ()
+                        request = SelectionRequest(concrete, conditions, layout, identity, nearby)
                         semantic = (rule.kind, rule.domain, rule.limit, rule.field, rule.direction, conditions,
-                                    rule.slots if rule.kind == DETAIL else ())
+                                    rule.slots if rule.kind == DETAIL else (), nearby)
                         if matches and semantic not in matches:
                             return None
                         rank = (priority, request.key())
@@ -251,11 +295,17 @@ class TrainedSelectionGraph:
                         end = start + len(word)
                         if units[start:end] == word:
                             spans = (*layout, (role, start, end)) if word else layout
-                            stack.append((index + 1, end, conditions, spans))
+                            stack.append((index + 1, end, conditions, spans, anchor))
+                elif role == ANCHOR_NAME:
+                    for width in self._anchor_widths.get(units[start:start + 1], ()):
+                        end = start + width
+                        if end <= len(units):
+                            stack.extend((index + 1, end, conditions, (*layout, (role, start, end)), node)
+                                         for node in self._anchor_names.get(units[start:end], ()))
                 elif start < len(units):
                     previous = conditions[-1] if conditions and layout[-1][0] == conditions[-1].field else None
                     for form in self._forms_by_first.get((rule.domain, role, units[start]), ()):
-                        stack.extend((index + 1, end, (*conditions, condition), (*layout, (role, start, end)))
+                        stack.extend((index + 1, end, (*conditions, condition), (*layout, (role, start, end)), anchor)
                                      for end, condition in form.matches(units, start, previous))
         return next(iter(matches.values()))[1] if len(matches) == 1 else None
 
@@ -279,7 +329,7 @@ def _bound_rule(rule, units, layout):
     """从已完整消费的原文跨度恢复既有规则的字段和间隙。"""
     slots, gaps, cursor = [], [], 0
     for role, start, end in layout:
-        if rule.kind == FIND and role and role not in SURFACE_ROLES:
+        if rule.kind == FIND and role and role not in SURFACE_ROLES and role not in NEARBY_ROLES:
             slots.append(role)
         elif rule.kind == DETAIL and rule.slots and role == PROPERTY:
             slots.append(rule.slots[len(slots)])
@@ -374,7 +424,9 @@ def read_selection_graph(path):
     ) or not {(INTRO,), (SEPARATOR,), (EMPTY,), (DETAIL_INTRO,)} <= presentation.keys()
             or any((rule.field, DETAIL) not in presentation for rule in rules if rule.kind == DETAIL)):
         raise ValueError("条件图缺少必需的词形、事实或规则")
-    turns = tuple(read_turn(key, forms, postings) for key in records.get("turns", ()))
+    turns = tuple(read_turn(key, forms, postings) for key in records.get("turns", ()) if key[:1] == (TURN,))
+    if len(turns) != len(records.get("turns", ())):
+        raise ValueError("独立筛选表包含其他义务")
     directory = {}
     for key in records.get("directory", ()):
         address, value = read_directory_value(key, entities)
@@ -387,6 +439,13 @@ def read_selection_graph(path):
     available = {(entities[entity][0], detail_field) for entity, detail_field in chain(facts, directory)}
     available.update((0, detail_field) for _, detail_field in tuple(available))
     detail_turns = index_detail_turns(records.get("detail_turn", ()), available)
+    nearby_keys = records.get("nearby_turn", ())
+    if any(key[:1] != (NEARBY_TURN,) for key in nearby_keys):
+        raise ValueError("邻接筛选表包含其他义务")
+    nearby_turns = tuple(read_turn(key, forms, postings) for key in nearby_keys)
+    domains = {domain for domain, _ in entities.values()}
+    if any(domain not in NEARBY_FIELDS or source not in ({0} | domains) for domain, _, _, _, source in nearby_turns):
+        raise ValueError("邻接筛选缺少来源域或目标域")
     group_fields = {field for entries in detail_turns.values() for _, fields, _, _ in entries
                     if isinstance(fields, tuple) for field in fields}
     if group_fields and not ({(DETAIL_UNKNOWN,), (DETAIL_FIELD_SEPARATOR,)}
@@ -395,4 +454,4 @@ def read_selection_graph(path):
     return TrainedSelectionGraph(identity, dict(forms), rules, entities, facts,
                                  {key: tuple(sorted(rows)) for key, rows in postings.items()},
                                  presentation, composed, turns, directory, detail_turns, typed_witnesses,
-                                 frozenset(available))
+                                 frozenset(available), nearby_turns)

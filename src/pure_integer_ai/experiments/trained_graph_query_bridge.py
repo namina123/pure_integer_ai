@@ -2173,10 +2173,9 @@ class TrainedGraphQueryBridge:
         if user_topic is not None:
             selected = _merge_memory_active_structures(selected, user_topic)
         if getattr(self, "selection_graph", None) is not None and self._input_observation_ref is not None:
-            from pure_integer_ai.cognition.shared.selection_program import FIND
             from pure_integer_ai.experiments.trained_selection_runtime import previous_selection, selection_request
             request = selection_request(self.selection_graph, input_structure)
-            if request is not None and request.rule.kind != FIND:
+            if request is not None and request.needs_previous():
                 prior = previous_selection(self.selection_graph, self.memory, self._input_observation_ref)
                 if prior is not None:
                     selected = _merge_memory_active_structures(selected, prior.inputs)

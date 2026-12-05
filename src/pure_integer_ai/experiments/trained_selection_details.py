@@ -19,6 +19,7 @@ MAX_DETAIL_FIELDS = 4
 ADDRESS, TELEPHONE, HOURS, HOTEL_TYPE, DISHES, NEARBY_ATTRACTION, NEARBY_HOTEL, NEARBY_RESTAURANT, DURATION, SUBWAY = range(5, 15)
 TEXT, IDENTIFIER, WORD_LIST, ENTITY_LIST = range(1, 5)
 TARGET_DOMAINS = {NEARBY_ATTRACTION: 1, NEARBY_HOTEL: 2, NEARBY_RESTAURANT: 3}
+NEARBY_FIELDS = {domain: field for field, domain in TARGET_DOMAINS.items()}
 VALUE_KINDS = {ADDRESS: TEXT, TELEPHONE: IDENTIFIER, HOURS: TEXT, HOTEL_TYPE: TEXT,
                DISHES: WORD_LIST, DURATION: TEXT, SUBWAY: TEXT,
                **dict.fromkeys(TARGET_DOMAINS, ENTITY_LIST)}
@@ -91,6 +92,7 @@ class DirectoryValue:
     key: tuple
     units: tuple
     partial: bool
+    targets: tuple = ()
 
 
 def read_directory_value(key, entities):
@@ -100,6 +102,7 @@ def read_directory_value(key, entities):
             or len(source) != 32 or any(byte > 255 for byte in source)
             or not members or (kind != WORD_LIST and len(members) != 1)):
         raise ValueError("目录属性缺少类型、唯一对象或来源")
+    targets = ()
     if kind == ENTITY_LIST:
         targets, = members
         domain = TARGET_DOMAINS[field]
@@ -121,4 +124,4 @@ def read_directory_value(key, entities):
         values, length = tuple(members[:MAX_RESULTS]), len(members)
     if not values:
         raise ValueError("目录属性无可解析成员")
-    return (entity, field), DirectoryValue(key, values, len(values) < length)
+    return (entity, field), DirectoryValue(key, values, len(values) < length, targets)
