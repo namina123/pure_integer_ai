@@ -14,6 +14,7 @@ from pure_integer_ai.cognition.shared.selection_program import (
 )
 from pure_integer_ai.cognition.shared.unicode_representation import validate_unicode_scalars
 from pure_integer_ai.cognition.understanding.query_open_roles import pack_record, unpack_record
+from pure_integer_ai.experiments.trained_selection_condition_groups import read_condition_bindings
 from pure_integer_ai.experiments.trained_selection_details import (
     MAX_DETAIL_FIELDS, NEARBY_FIELDS, PROPERTY, TARGET_DOMAINS, index_detail_turns, read_directory_value,
 )
@@ -30,7 +31,8 @@ GRAPH, FORM, RULE, REQUEST, LAYOUT, ENTITY, FACT, PRESENTATION = range(93400, 93
 LINKS = 93412
 REQUIRED_TABLES = ("form", "rule", "entity", "fact", "presentation")
 OPTIONAL_TABLES = ("links", "turns", "directory", "detail_turn",
-                   "typed_value", "typed_fact", "typed_form", "typed_alias", "nearby_turn", "displayed_turn")
+                   "typed_value", "typed_fact", "typed_form", "typed_alias", "nearby_turn", "displayed_turn",
+                   "condition_group", "condition_binding")
 MAX_INPUT = 256
 MAX_VISITS = 4096
 INTRO, SEPARATOR, EMPTY, DETAIL_INTRO, DETAIL_PARTIAL = range(1, 6)
@@ -191,8 +193,10 @@ class TrainedSelectionGraph:
     detail_availability: frozenset = frozenset()
     nearby_turns: tuple = ()
     displayed_turns: tuple = ()
+    condition_turns: tuple = ()
     _all_turns: tuple = field(init=False, repr=False, compare=False)
     _turn_starts: tuple = field(init=False, repr=False, compare=False)
+    _condition_starts: tuple = field(init=False, repr=False, compare=False)
     _forms_by_first: dict = field(init=False, repr=False, compare=False)
     _turn_requirements: dict = field(init=False, repr=False, compare=False)
     _anchor_names: dict = field(init=False, repr=False, compare=False)
@@ -210,7 +214,9 @@ class TrainedSelectionGraph:
         object.__setattr__(self, "_anchor_names", dict(names))
         object.__setattr__(self, "_anchor_widths", {key: tuple(sorted(sizes)) for key, sizes in widths.items()})
         object.__setattr__(self, "_all_turns", all_turns)
-        object.__setattr__(self, "_turn_starts", index_turn_starts(all_turns, self.forms, tuple(sorted(widths))))
+        initials = tuple(sorted(widths))
+        object.__setattr__(self, "_turn_starts", index_turn_starts(all_turns, self.forms, initials))
+        object.__setattr__(self, "_condition_starts", index_turn_starts(self.condition_turns, self.forms, initials))
         indexed = defaultdict(list)
         for (domain, field_id), group in self.forms.items():
             for form in group:
@@ -222,14 +228,14 @@ class TrainedSelectionGraph:
                 tuple(sorted({role for role, words in parts if not words and role != ANCHOR_NAME})),
                 tuple(dict.fromkeys(words for _, words in parts if words and words[0])),
             )
-            for _, _, parts, identity, *_ in all_turns
+            for _, _, parts, identity, *_ in chain(all_turns, self.condition_turns)
         }
         object.__setattr__(self, "_turn_requirements", requirements)
 
-    def _viable_turns(self, units):
+    def _viable_turns(self, units, turns, index):
         """预查必需的字段和字面跨度，允许整轮解析继续裁决次序与竞争。"""
         available, surfaces, spans = {}, {}, {}
-        for turn in starting_turns(self._all_turns, self._turn_starts, units):
+        for turn in starting_turns(turns, index, units):
             domain = turn[0]
             fields, literals = self._turn_requirements[turn[3]]
             for words in literals:
@@ -259,9 +265,9 @@ class TrainedSelectionGraph:
             )
         return available[scope]
 
-    def _find_candidates(self, units):
-        """投影独立或邻接筛选，来源域只由后者携带。"""
-        for domain, limit, parts, identity, *source in self._viable_turns(units):
+    def _find_candidates(self, units, turns, index):
+        """投影有序筛选义务，保留邻接或集合的来源约束。"""
+        for domain, limit, parts, identity, *source in self._viable_turns(units, turns, index):
             priority = 2 + int(parts[0][0] == LEADING_CLAUSE or parts[-1][0] == TRAILING_CLAUSE)
             yield SelectionRule(FIND, domain, limit, 0, 0, (), ()), parts, identity, priority, tuple(source)
 
@@ -276,14 +282,23 @@ class TrainedSelectionGraph:
         named_at_start = self.detail_turns.get(0, ()) if units[:1] in self._anchor_widths else ()
         details = ((rule, parts, identity, 1, ()) for rule, parts, identity in
                    _detail_candidates(chain(details_at_start, named_at_start)))
-        visits = 0
+        trained = self._find_candidates(units, self._all_turns, self._turn_starts)
+        request, remaining = self._match_candidates(units, chain(legacy, trained, details), MAX_VISITS)
+        if request is not None or not remaining or not self.condition_turns:
+            return request
+        derived = self._find_candidates(units, self.condition_turns, self._condition_starts)
+        request, _ = self._match_candidates(units, derived, remaining)
+        return request
+
+    def _match_candidates(self, units, candidates, remaining):
+        """共享整轮读取预算，竞争与预算耗尽终止进一步尝试。"""
         matches = {}
-        for rule, parts, identity, priority, scope in chain(legacy, self._find_candidates(units), details):
+        for rule, parts, identity, priority, scope in candidates:
             stack = [(0, 0, (), (), 0)]
             while stack:
-                visits += 1
-                if visits > MAX_VISITS:
-                    return None
+                if not remaining:
+                    return None, 0
+                remaining -= 1
                 index, start, conditions, layout, anchor = stack.pop()
                 if index == len(parts):
                     if start == len(units):
@@ -297,7 +312,7 @@ class TrainedSelectionGraph:
                         semantic = (rule.kind, rule.domain, rule.limit, rule.field, rule.direction, conditions,
                                     rule.slots if rule.kind == DETAIL else (), nearby, subject, displayed)
                         if matches and semantic not in matches:
-                            return None
+                            return None, 0
                         rank = (priority, request.key())
                         if semantic not in matches or rank < matches[semantic][0]:
                             matches[semantic] = rank, request
@@ -322,7 +337,7 @@ class TrainedSelectionGraph:
                     for form in self._forms_by_first.get((rule.domain, role, units[start]), ()):
                         stack.extend((index + 1, end, (*conditions, condition), (*layout, (role, start, end)), anchor)
                                      for end, condition in form.matches(units, start, previous))
-        return next(iter(matches.values()))[1] if len(matches) == 1 else None
+        return (next(iter(matches.values()))[1] if matches else None), remaining
 
 
 def _gap_parts(slots, alternatives):
@@ -468,6 +483,11 @@ def read_selection_graph(path):
         raise ValueError("邻接筛选缺少来源域或目标域")
     if any(domain not in NEARBY_FIELDS for domain, *_ in displayed_turns):
         raise ValueError("展示集合筛选缺少目标域")
+    base_keys = chain(records.get("turns", ()), nearby_keys, displayed_keys)
+    base_turns = (*turns, *nearby_turns, *displayed_turns)
+    condition_turns = read_condition_bindings(tuple(zip(base_keys, base_turns, strict=True)),
+                                              records.get("condition_group", ()),
+                                              records.get("condition_binding", ()), forms, postings)
     group_fields = {field for entries in detail_turns.values() for _, fields, _, _ in entries
                     if isinstance(fields, tuple) for field in fields}
     if group_fields and not ({(DETAIL_UNKNOWN,), (DETAIL_FIELD_SEPARATOR,)}
@@ -476,4 +496,4 @@ def read_selection_graph(path):
     return TrainedSelectionGraph(identity, dict(forms), rules, entities, facts,
                                  {key: tuple(sorted(rows)) for key, rows in postings.items()},
                                  presentation, composed, turns, directory, detail_turns, typed_witnesses,
-                                 frozenset(available), nearby_turns, displayed_turns)
+                                 frozenset(available), nearby_turns, displayed_turns, condition_turns)

@@ -21,6 +21,9 @@ from pure_integer_ai.experiments.trained_selection_details import (
     ADDRESS, DETAIL_JOIN, DIRECTORY_VALUE, ENTITY_LIST, IDENTIFIER, NEARBY_RESTAURANT, PROPERTY, TELEPHONE, VICINITY,
     detail_group_key, index_detail_turns, named_detail_key, read_directory_value,
 )
+from pure_integer_ai.experiments.trained_selection_condition_groups import (
+    condition_binding_key, condition_group_key, read_condition_bindings, relation_digest,
+)
 from pure_integer_ai.experiments.trained_selection_graph import (
     DETAIL_FIELD_LABEL, DETAIL_FIELD_SEPARATOR, DETAIL_INTRO, DETAIL_PARTIAL, DETAIL_UNKNOWN, EMPTY, FACT, INTRO,
     SEPARATOR,
@@ -224,6 +227,46 @@ def test_turn_start_index_keeps_optional_opening_and_competing_numeric_reads(mon
     ambiguous = TrainedSelectionGraph((), forms, (), {}, {}, postings, {}, turns=(*graph.turns, competing))
     assert ambiguous.match(bare) is None
     assert ambiguous.match(greeted).rule.limit == 1
+
+
+def test_condition_group_binding_reuses_an_ordered_integer_subsequence():
+    """条件组跨问式挂载时保留字段次序并重新通过整轮校验。"""
+    forms = {
+        (1, 1): (ConditionForm(1, 1, GE, _units("评分"), (), _units("分以上")),),
+        (1, 2): (ConditionForm(1, 2, LE, _units("门票"), (), _units("元以下")),),
+    }
+    postings = {(1, 1): ((450, 1),), (1, 2): ((1000, 1),)}
+    cue, domain, end = ((REQUEST_CUE, (_units("找"),)), (DOMAIN_NAME, (_units("的景点"),)),
+                        (CLOSING, (_units("。"),)))
+    body = (cue, (1, ()), domain, end)
+    reference = DISPLAYED_REFERENCE, (_units("这些景点中"),)
+    nearby = (ANCHOR_NAME, ()), (NEARBY_CUE, (_units("附近"),))
+    keys = (turn_key(1, 1, body), nearby_turn_key(1, 1, 0, (*nearby, *body)),
+            displayed_turn_key(1, 1, 0, 0, (reference, *body)))
+    bases = tuple(read_turn(key, forms, postings) for key in keys)
+    group_key = condition_group_key(1, (
+        (2, ()), (CONNECTOR, (_units("且"),)), (1, ()),
+    ))
+    bindings = tuple(condition_binding_key(base[3], relation_digest(group_key)) for base in bases)
+    derived = read_condition_bindings(tuple(zip(keys, bases, strict=True)), (group_key,), bindings, forms, postings)
+    parent = TrainedSelectionGraph((), forms, (), {9: (2, _units("甲酒店"))}, {}, postings, {},
+                                   turns=bases[:1], nearby_turns=bases[1:2], displayed_turns=bases[2:])
+    graph = replace(parent, condition_turns=derived)
+    old = _units("找评分4分以上的景点。")
+    assert graph.match(old).key() == parent.match(old).key()
+    for prefix, scoped, displayed in (("", (), ()), ("甲酒店附近", (0, 9), ()),
+                                      ("这些景点中", (), (0, 0))):
+        raw = _units(prefix + "找门票20元以下且评分4分以上的景点。")
+        assert parent.match(raw) is None
+        request = graph.match(raw)
+        assert request.conditions == (Condition(2, LE, 2000), Condition(1, GE, 400))
+        assert (request.nearby, request.displayed) == (scoped, displayed)
+    assert graph.match(_units("找评分4分以上且门票20元以下的景点。")) is None
+
+    foreign = condition_group_key(2, ((2, ()),))
+    bad = condition_binding_key(bases[0][3], relation_digest(foreign))
+    with pytest.raises(ValueError, match="同域"):
+        read_condition_bindings(((keys[0], bases[0]),), (foreign,), (bad,), forms, postings)
 
 
 def test_mixed_turn_preserves_membership_order_and_skips_impossible_layouts(monkeypatch):
