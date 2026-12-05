@@ -9,9 +9,10 @@ from fit_crosswoz_selection import ALLOWED, AREAS, FIELDS, ORDINARY_SUPPORT, num
 from pure_integer_ai.cognition.understanding.query_open_roles import pack_record, unpack_record
 from pure_integer_ai.experiments.trained_selection_graph import ENTITY
 from pure_integer_ai.experiments.trained_selection_details import (
-    ADDRESS, DIRECTORY_VALUE, DISHES, DURATION, ENTITY_LIST, HOTEL_TYPE, HOURS, NEARBY_ATTRACTION,
+    ADDRESS, DIRECTORY_VALUE, DISHES, DURATION, ENTITY_LIST, HOTEL_TYPE, HOURS,
+    MAX_DETAIL_FIELDS, NEARBY_ATTRACTION,
     NEARBY_HOTEL, NEARBY_RESTAURANT, PROPERTY, QUESTION, REFERENCE, SUBWAY, TARGET_DOMAINS,
-    TELEPHONE, VALUE_KINDS, VICINITY, WORD_LIST, detail_turn_key,
+    TELEPHONE, VALUE_KINDS, VICINITY, WORD_LIST, detail_turn_key, joined_properties,
 )
 from pure_integer_ai.experiments.trained_selection_turns import (
     CLOSING, CONNECTOR, DOMAIN_NAME, MAX_LITERAL_WIDTH, MEMBER, OPENING, REQUEST_CUE,
@@ -132,19 +133,22 @@ def _course(area, slot):
                         key=lambda pair: (-len(pair[1]), pair[0], pair[1])))
 
 
-def _read_question(raw, course, nearby):
+def _read_question(raw, course, nearby, property_roles=(PROPERTY,)):
     """返回完整原序读法，作用域外文本不进入可复用成员。"""
     if not 1 <= len(raw) <= MAX_LITERAL_WIDTH:
         return None
     stack = [(0, ())]
     matches = []
+    properties = frozenset(property_roles)
+    group = len(properties) > 1
     while stack:
         start, parts = stack.pop()
         roles = tuple(item[0] for item in parts)
         if start == len(raw):
-            if (roles.count(PROPERTY) == 1 and roles.count(VICINITY) == nearby
+            if (properties.issubset(roles) and roles.count(VICINITY) == nearby
+                    and (not group or joined_properties(roles, properties))
                     and (raw[-1] in QUESTION_PUNCT or raw.rstrip("。！!").endswith(("呢", "吗", "么", "嘛", "不"))
-                         or any((role == PROPERTY and raw[left:right] in QUESTION_PROPERTIES)
+                         or any((role in properties and raw[left:right] in QUESTION_PROPERTIES)
                                 or (role == REQUEST_CUE and raw[left:right] not in WEAK_REQUESTS)
                                 or (role == QUESTION and raw[left:right] not in LIST_QUESTIONS)
                                 for role, left, right in parts))):
@@ -159,10 +163,11 @@ def _read_question(raw, course, nearby):
                     or (role == OPENING and any(existing != OPENING for existing in roles))
                     or (role in (REFERENCE, DOMAIN_NAME) and any(
                         existing in (REFERENCE, DOMAIN_NAME) for existing in roles))
-                    or (role in (PROPERTY, VICINITY) and role in roles)):
+                    or ((role in properties or role == VICINITY) and role in roles)):
                 continue
             stack.append((end, (*parts, (role, start, end))))
-    if not matches:
+    if not matches or (group and len({tuple(role for role, _, _ in parts if role in properties)
+                                      for parts in matches}) != 1):
         return None
     return min(matches, key=lambda parts: (
         -int(any(role == DOMAIN_NAME for role, _, _ in parts)), len(parts),
@@ -199,13 +204,12 @@ def _stated_value(slot, value, labels, reply):
     return None
 
 
-def learn_details(dialogues, catalog):
-    """用不同来源会话和对象支持每个位置的原序关系。"""
+def grounded_details(dialogues, catalog, stats, *, multiple=False):
+    """沿紧邻答复核对同一对象与全部请求的目录字段。"""
     by_area = {name: {} for name in AREAS}
     areas = {entry[0]: name for name, entry in AREAS.items()}
     for domain, name, line, checksum, properties in catalog:
         by_area[areas[domain]].setdefault("".join(map(chr, name)), []).append((line, checksum, properties))
-    courses, observations, stats = {}, [], Counter()
     for identifier, dialogue in sorted(dialogues.items()):
         messages = dialogue["messages"]
         for turn in range(1, len(messages) - 1):
@@ -213,13 +217,17 @@ def learn_details(dialogues, catalog):
             if (prior["role"], current["role"], following["role"]) != ("sys", "usr", "sys"):
                 continue
             requests = {(area, slot) for act, area, slot, _ in current["dialog_act"] if act == "Request"}
-            if len(requests) != 1:
+            minimum, maximum = (2, MAX_DETAIL_FIELDS) if multiple else (1, 1)
+            areas_requested = {area for area, _ in requests}
+            if not minimum <= len(requests) <= maximum or len(areas_requested) != 1:
                 continue
-            area, slot = next(iter(requests))
-            if area not in AREAS or slot not in FIELD_IDS:
+            area, = areas_requested
+            slots = tuple(sorted(slot for _, slot in requests))
+            if area not in AREAS or any(slot not in FIELD_IDS for slot in slots):
                 continue
             domain = AREAS[area][0]
-            if (slot in FIELDS and slot not in ALLOWED[domain]) or any(
+            if any((slot in FIELDS and slot not in ALLOWED[domain])
+                   or (multiple and FIELD_IDS[slot] in TARGET_DOMAINS) for slot in slots) or any(
                 act in ("Inform", "Select") and (where != area or prop != "名称")
                 for act, where, prop, _ in current["dialog_act"]
             ):
@@ -241,25 +249,37 @@ def learn_details(dialogues, catalog):
             if len(rows) != 1:
                 continue
             line, checksum, attributes = rows[0]
-            answers = tuple(value for act, where, prop, value in following["dialog_act"]
-                            if act in DELIVERY_ACTS and where == area and prop == slot and isinstance(value, str))
-            values = _stated_value(slot, attributes.get(slot), answers, following["content"])
-            if values is None:
+            if multiple:
+                stats["detail_subject"] += 1
+            answers = {slot: [] for slot in slots}
+            for act, where, prop, value in following["dialog_act"]:
+                if act in DELIVERY_ACTS and where == area and prop in answers and isinstance(value, str):
+                    answers[prop].append(value)
+            values = tuple(_stated_value(slot, attributes.get(slot), answers[slot], following["content"])
+                           for slot in slots)
+            if None in values:
                 continue
             stats["detail_grounded"] += 1
-            field = FIELD_IDS[slot]
-            if (area, slot) not in courses:
-                first = defaultdict(list)
-                for role, word in _course(area, slot):
-                    first[word[0]].append((role, word))
-                courses[area, slot] = first
-            raw = current["content"]
-            spans = _read_question(raw, courses[area, slot], field in TARGET_DOMAINS)
-            if spans is None:
-                continue
-            parts = tuple((role, start, end, units(raw[start:end])) for role, start, end in spans)
-            scope = domain if any(role == DOMAIN_NAME for role, *_ in parts) else 0
-            observations.append((identifier, turn, domain, line, checksum, scope, field, parts, values))
+            yield identifier, turn, area, domain, line, checksum, slots, values, current["content"]
+
+
+def learn_details(dialogues, catalog):
+    """用不同来源会话和对象支持每个位置的原序关系。"""
+    courses, observations, stats = {}, [], Counter()
+    for identifier, turn, area, domain, line, checksum, (slot,), (values,), raw in grounded_details(
+            dialogues, catalog, stats):
+        field = FIELD_IDS[slot]
+        if (area, slot) not in courses:
+            first = defaultdict(list)
+            for role, word in _course(area, slot):
+                first[word[0]].append((role, word))
+            courses[area, slot] = first
+        spans = _read_question(raw, courses[area, slot], field in TARGET_DOMAINS)
+        if spans is None:
+            continue
+        parts = tuple((role, start, end, units(raw[start:end])) for role, start, end in spans)
+        scope = domain if any(role == DOMAIN_NAME for role, *_ in parts) else 0
+        observations.append((identifier, turn, domain, line, checksum, scope, field, parts, values))
     layouts = adopt_details(observations, reuse_members=True)
     stats.update(detail_observations=len(observations), detail_layouts=len(layouts))
     return DetailLearning(layouts, tuple(observations), stats)

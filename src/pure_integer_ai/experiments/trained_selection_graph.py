@@ -14,7 +14,9 @@ from pure_integer_ai.cognition.shared.selection_program import (
 )
 from pure_integer_ai.cognition.shared.unicode_representation import validate_unicode_scalars
 from pure_integer_ai.cognition.understanding.query_open_roles import pack_record, unpack_record
-from pure_integer_ai.experiments.trained_selection_details import index_detail_turns, read_directory_value
+from pure_integer_ai.experiments.trained_selection_details import (
+    MAX_DETAIL_FIELDS, PROPERTY, TARGET_DOMAINS, index_detail_turns, read_directory_value,
+)
 from pure_integer_ai.experiments.trained_selection_turns import (
     LEADING_CLAUSE, MAX_LITERAL_WIDTH, SURFACE_ROLES, TRAILING_CLAUSE, index_turn_starts, read_turn, starting_turns,
 )
@@ -30,6 +32,7 @@ OPTIONAL_TABLES = ("links", "turns", "directory", "detail_turn",
 MAX_INPUT = 256
 MAX_VISITS = 4096
 INTRO, SEPARATOR, EMPTY, DETAIL_INTRO, DETAIL_PARTIAL = range(1, 6)
+DETAIL_FIELD_SEPARATOR, DETAIL_UNKNOWN, DETAIL_FIELD_LABEL = 6, 7, 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,6 +108,10 @@ class SelectionRule:
     slots: tuple
     gaps: tuple
 
+    def detail_fields(self):
+        """恢复续问字段的原序，兼容已有单属性规则。"""
+        return (self.field,) if self.field else self.slots
+
     def key(self):
         """包含规则角色和原序，独立于存储行号。"""
         return pack_record(RULE, (self.kind, self.domain, self.limit, self.field, self.direction),
@@ -121,7 +128,10 @@ class SelectionRule:
             REVISE: not any((rule.domain, rule.limit, rule.field, rule.direction)) and len(slots) == 1,
             ORDER: not any((rule.domain, rule.limit, len(slots))) and rule.field > 0
                    and rule.direction in (ASCENDING, DESCENDING),
-            DETAIL: not any((rule.limit, rule.direction, len(slots))) and rule.field > 0,
+            DETAIL: not (rule.limit or rule.direction) and (
+                (rule.field > 0 and not slots)
+                or (rule.field == 0 and 2 <= len(slots) <= MAX_DETAIL_FIELDS
+                    and len(set(slots)) == len(slots) and not set(slots).intersection(TARGET_DOMAINS))),
         }
         if (not valid.get(rule.kind) or len(gaps) != len(slots) + 1 or not any(gaps)
                 or sum(map(len, gaps)) > MAX_LITERAL_WIDTH or any(field < 1 for field in slots)):
@@ -164,6 +174,7 @@ class TrainedSelectionGraph:
     directory: dict = field(default_factory=dict)
     detail_turns: dict = field(default_factory=dict)
     typed_witnesses: dict = field(default_factory=dict)
+    detail_availability: frozenset = frozenset()
     _turn_starts: tuple = field(init=False, repr=False, compare=False)
     _forms_by_first: dict = field(init=False, repr=False, compare=False)
     _turn_requirements: dict = field(init=False, repr=False, compare=False)
@@ -209,8 +220,8 @@ class TrainedSelectionGraph:
         turns = ((SelectionRule(FIND, domain, limit, 0, 0, (), ()), parts, identity,
                   2 + int(parts[0][0] == LEADING_CLAUSE or parts[-1][0] == TRAILING_CLAUSE))
                  for domain, limit, parts, identity in self._viable_turns(units))
-        details = ((SelectionRule(DETAIL, domain, 0, detail_field, 0, (), ()), parts, identity, 1)
-                   for domain, detail_field, parts, identity in self.detail_turns.get(units[0], ()))
+        details = ((rule, parts, identity, 1)
+                   for rule, parts, identity in _detail_candidates(self.detail_turns.get(units[0], ())))
         visits = 0
         matches = {}
         for rule, parts, identity, priority in chain(legacy, turns, details):
@@ -226,7 +237,8 @@ class TrainedSelectionGraph:
                         if concrete is None:
                             continue
                         request = SelectionRequest(concrete, conditions, layout, identity)
-                        semantic = (rule.kind, rule.domain, rule.limit, rule.field, rule.direction, conditions)
+                        semantic = (rule.kind, rule.domain, rule.limit, rule.field, rule.direction, conditions,
+                                    rule.slots if rule.kind == DETAIL else ())
                         if matches and semantic not in matches:
                             return None
                         rank = (priority, request.key())
@@ -256,14 +268,25 @@ def _gap_parts(slots, alternatives):
             yield slots[index], ()
 
 
+def _detail_candidates(entries):
+    """投影已验证的单字段与多字段续问，兼容旧布局的字段身份。"""
+    for domain, fields, parts, identity in entries:
+        field, slots = (0, fields) if isinstance(fields, tuple) else (fields, ())
+        yield SelectionRule(DETAIL, domain, 0, field, 0, slots, ()), parts, identity
+
+
 def _bound_rule(rule, units, layout):
     """从已完整消费的原文跨度恢复既有规则的字段和间隙。"""
     slots, gaps, cursor = [], [], 0
     for role, start, end in layout:
         if rule.kind == FIND and role and role not in SURFACE_ROLES:
             slots.append(role)
-            gaps.append(units[cursor:start])
-            cursor = end
+        elif rule.kind == DETAIL and rule.slots and role == PROPERTY:
+            slots.append(rule.slots[len(slots)])
+        else:
+            continue
+        gaps.append(units[cursor:start])
+        cursor = end
     gaps.append(units[cursor:])
     if sum(map(len, gaps)) > MAX_LITERAL_WIDTH:
         return None
@@ -364,6 +387,12 @@ def read_selection_graph(path):
     available = {(entities[entity][0], detail_field) for entity, detail_field in chain(facts, directory)}
     available.update((0, detail_field) for _, detail_field in tuple(available))
     detail_turns = index_detail_turns(records.get("detail_turn", ()), available)
+    group_fields = {field for entries in detail_turns.values() for _, fields, _, _ in entries
+                    if isinstance(fields, tuple) for field in fields}
+    if group_fields and not ({(DETAIL_UNKNOWN,), (DETAIL_FIELD_SEPARATOR,)}
+                             | {(DETAIL_FIELD_LABEL, field) for field in group_fields}) <= presentation.keys():
+        raise ValueError("多属性续问缺少完整输出词形")
     return TrainedSelectionGraph(identity, dict(forms), rules, entities, facts,
                                  {key: tuple(sorted(rows)) for key, rows in postings.items()},
-                                 presentation, composed, turns, directory, detail_turns, typed_witnesses)
+                                 presentation, composed, turns, directory, detail_turns, typed_witnesses,
+                                 frozenset(available))

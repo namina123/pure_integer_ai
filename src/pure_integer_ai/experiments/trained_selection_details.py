@@ -14,6 +14,8 @@ from pure_integer_ai.storage.integer_codec import encode_integer_tuple
 
 
 DETAIL_TURN, DIRECTORY_VALUE, REFERENCE, PROPERTY, QUESTION, VICINITY = range(93425, 93431)
+DETAIL_GROUP, DETAIL_JOIN = 93435, 93436
+MAX_DETAIL_FIELDS = 4
 ADDRESS, TELEPHONE, HOURS, HOTEL_TYPE, DISHES, NEARBY_ATTRACTION, NEARBY_HOTEL, NEARBY_RESTAURANT, DURATION, SUBWAY = range(5, 15)
 TEXT, IDENTIFIER, WORD_LIST, ENTITY_LIST = range(1, 5)
 TARGET_DOMAINS = {NEARBY_ATTRACTION: 1, NEARBY_HOTEL: 2, NEARBY_RESTAURANT: 3}
@@ -30,25 +32,46 @@ def detail_turn_key(domain, field, parts):
                        *(pack_record(MEMBER, (role,), *words) for role, words in parts))
 
 
+def detail_group_key(domain, fields, parts):
+    """保存多属性请求的有序字段身份和完整的逐位置词形。"""
+    return pack_record(DETAIL_GROUP, (domain, *fields),
+                       *(pack_record(MEMBER, (role,), *words) for role, words in parts))
+
+
+def joined_properties(roles, property_roles):
+    """检查连接成员恰好分隔属性，且每对连续属性都有连接。"""
+    positions = tuple(index for index, role in enumerate(roles) if role in property_roles)
+    joins = tuple(index for index, role in enumerate(roles) if role == DETAIL_JOIN)
+    return (len(positions) >= 2 and len(joins) == len(positions) - 1
+            and all(left < join < right for left, join, right in zip(positions[:-1], joins, positions[1:], strict=True)))
+
+
 def read_detail_turn(key, available):
-    """读取一个有独立属性角色和完整表层范围的续问布局。"""
-    (domain, field), *members = unpack_record(key, DETAIL_TURN)
+    """读取原有单字段布局或带显式连接的多字段布局。"""
+    group = key[:1] == (DETAIL_GROUP,)
+    (domain, *fields), *members = unpack_record(key, DETAIL_GROUP if group else DETAIL_TURN)
+    roles_allowed = DETAIL_ROLES | {DETAIL_JOIN} if group else DETAIL_ROLES
     parts = []
     for member in members:
         (role,), *words = unpack_record(member, MEMBER)
-        if (role not in DETAIL_ROLES or not words or words != sorted(set(words))
+        if (role not in roles_allowed or not words or words != sorted(set(words))
                 or any(not 1 <= len(word) <= MAX_LITERAL_WIDTH for word in words)):
             raise ValueError("续问布局词形不规范")
         for word in words:
             validate_unicode_scalars(word)
         parts.append((role, tuple(words)))
     roles = tuple(role for role, _ in parts)
-    if ((domain, field) not in available or roles.count(PROPERTY) != 1
+    valid_fields = (2 <= len(fields) <= MAX_DETAIL_FIELDS and len(set(fields)) == len(fields)
+                    and not set(fields).intersection(TARGET_DOMAINS)
+                    and joined_properties(roles, (PROPERTY,))) if group else len(fields) == 1
+    if (not valid_fields or any((domain, field) not in available for field in fields)
+            or roles.count(PROPERTY) != len(fields)
+            or (group and VICINITY in roles)
             or roles.count(DOMAIN_NAME) != bool(domain)
             or roles.count(REFERENCE) + roles.count(DOMAIN_NAME) > 1
             or sum(max(map(len, words)) for _, words in parts) > MAX_LITERAL_WIDTH):
         raise ValueError("续问缺少独立属性或合法作用域")
-    return domain, field, tuple(parts), tuple(sha256(encode_integer_tuple(key)).digest())
+    return domain, tuple(fields) if group else fields[0], tuple(parts), tuple(sha256(encode_integer_tuple(key)).digest())
 
 
 def index_detail_turns(keys, available):

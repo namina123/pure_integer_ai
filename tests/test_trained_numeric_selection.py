@@ -1,5 +1,6 @@
 """验证筛选读法与条件、排序及事实证据的绑定。"""
 
+from dataclasses import replace
 from functools import partial
 from types import SimpleNamespace
 
@@ -16,11 +17,17 @@ from pure_integer_ai.cognition.understanding.query_input_structure import Traine
 from pure_integer_ai.experiments import trained_selection_graph
 from pure_integer_ai.experiments.trained_dialogue_memory_graph import TrainedDialogueMemoryGraph
 from pure_integer_ai.experiments.trained_response_delivery import record_generic_response_delivery
+from pure_integer_ai.experiments.trained_selection_details import (
+    ADDRESS, DETAIL_JOIN, DIRECTORY_VALUE, IDENTIFIER, PROPERTY, TELEPHONE,
+    detail_group_key, index_detail_turns, read_directory_value,
+)
 from pure_integer_ai.experiments.trained_selection_graph import (
-    DETAIL_INTRO, EMPTY, FACT, INTRO, SEPARATOR, ConditionForm, SelectionRule, TrainedSelectionGraph,
+    DETAIL_FIELD_LABEL, DETAIL_FIELD_SEPARATOR, DETAIL_INTRO, DETAIL_UNKNOWN, EMPTY, FACT, INTRO, SEPARATOR,
+    ConditionForm, SelectionRule, TrainedSelectionGraph,
 )
 from pure_integer_ai.experiments.trained_selection_runtime import (
-    _calculate, _read_input, build_selection, previous_selection, selection_hypothesis,
+    _calculate, _detail_group_surface, _read_input, _single_surface, build_selection, previous_selection,
+    selection_hypothesis,
 )
 from pure_integer_ai.experiments.trained_selection_turns import (
     CLOSING, CONNECTOR, DOMAIN_NAME, LEADING_CLAUSE, OPENING, REQUEST_CUE, TRAILING_CLAUSE, read_turn, turn_key,
@@ -84,6 +91,58 @@ def test_rank_keeps_delivered_members_and_revision_recomputes_conjunction():
     detail = SimpleNamespace(rule=SelectionRule(DETAIL, 0, 0, 2, 0, (), ((),)), conditions=())
     assert _calculate(graph, detail, prior, 50) is None
     assert _calculate(graph, detail, None, 50) is None
+
+
+def test_ordered_details_preserve_missing_slot_and_legacy_numeric_unit():
+    """同一对象按原序交付，读法竞争或对象未定时维持未决。"""
+    score, source, phone_source = 4, (5,) * 32, (9,) * 32
+    entities = {1: (3, _units("甲")), 2: (3, _units("乙")), 3: (3, _units("丙"))}
+    number = pack_record(FACT, (1, score, 8500, 1), source)
+    phone = pack_record(DIRECTORY_VALUE, (1, TELEPHONE, IDENTIFIER, 1), phone_source, _units("010-123456"))
+    available = frozenset((domain, field) for domain in (0, 3) for field in (score, ADDRESS, TELEPHONE))
+    words = {score: "人均", ADDRESS: "地址", TELEPHONE: "电话"}
+    orders = ((score, ADDRESS, TELEPHONE), (TELEPHONE, ADDRESS, score))
+
+    def group(fields, surface_order):
+        """构造原序关系，保留相同表面对应多读法的对照。"""
+        parts = [(DOMAIN_NAME, (_units("这家餐馆的"),))]
+        for index, field in enumerate(surface_order):
+            if index:
+                parts.append((DETAIL_JOIN, (_units("和"),)))
+            parts.append((PROPERTY, (_units(words[field]),)))
+        parts.append((CLOSING, (_units("？"),)))
+        return detail_group_key(3, fields, parts)
+
+    keys = tuple(group(order, order) for order in orders)
+    single = SelectionRule(DETAIL, 0, 0, score, 0, (), (_units("人均多少？"),))
+    graph = TrainedSelectionGraph(
+        source, {}, (single,), entities, {(1, score): (8500, number)}, {},
+        {(score, DETAIL): _units("元"), (DETAIL_INTRO,): _units("已知数值为："), (SEPARATOR,): _units("、"),
+         (DETAIL_UNKNOWN,): _units("暂无可靠信息"), (DETAIL_FIELD_SEPARATOR,): _units("。"),
+         **{(DETAIL_FIELD_LABEL, field): _units(word + "：") for field, word in words.items()}},
+        directory=dict((read_directory_value(phone, entities),)), detail_turns=index_detail_turns(keys, available),
+        detail_availability=available,
+    )
+    prior = SimpleNamespace(selection=Selection(3, 3, (Condition(score, GE, 5000),)), entities=(1,))
+    expected = (("85元", "暂无可靠信息", "010-123456"), ("010-123456", "暂无可靠信息", "85元"))
+    texts = tuple(_units("这家餐馆的" + "和".join(words[field] for field in order) + "？") for order in orders)
+    for raw, order, values, witnesses in zip(texts, orders, expected, ((number, phone), (phone, number)), strict=True):
+        request = graph.match(raw)
+        assert SelectionRule.from_key(request.rule.key()).detail_fields() == order
+        assert _calculate(graph, request, prior, 7) == (prior.selection, (1,), witnesses, 7)
+        assert _calculate(graph, request, prior, 6) is None
+        slots, surface = _detail_group_surface(graph, 1, order, witnesses, 1)
+        assert tuple(slot.filler_surface for slot in slots) == values
+        assert slots[0].source_hash != slots[2].source_hash and slots[1].source_hash == 1
+        assert surface == "。".join(words[field] + "：" + value for field, value in zip(order, values, strict=True))
+        for objects in ((1, 2), (3,)):
+            assert _calculate(graph, request, SimpleNamespace(selection=prior.selection, entities=objects), 7) is None
+        assert _calculate(graph, request, None, 7) is None
+    conflict = group(orders[1], orders[0])
+    assert replace(graph, detail_turns=index_detail_turns((*keys, conflict), available)).match(texts[0]) is None
+    assert graph.match(_units("「") + texts[0] + _units("」")) is None
+    assert graph.match(_units("人均多少？")).rule == single
+    assert _single_surface(graph, single, (1,), slots[-1].role, 1)[1] == "已知数值为：85元"
 
 
 def test_turn_members_preserve_postposed_request_and_disagree_with_conflicting_legacy_reading():

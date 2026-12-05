@@ -30,7 +30,10 @@ from pure_integer_ai.experiments.trained_response_delivery import (
     DELIVERY_PROOF_IDENTITY, GenericResponseGeneration, read_delivery_proof,
 )
 from pure_integer_ai.experiments.trained_selection_details import TARGET_DOMAINS
-from pure_integer_ai.experiments.trained_selection_graph import DETAIL_INTRO, DETAIL_PARTIAL, EMPTY, FACT, INTRO, SEPARATOR
+from pure_integer_ai.experiments.trained_selection_graph import (
+    DETAIL_FIELD_LABEL, DETAIL_FIELD_SEPARATOR, DETAIL_INTRO, DETAIL_PARTIAL, DETAIL_UNKNOWN, EMPTY, FACT, INTRO,
+    SEPARATOR,
+)
 
 
 SIGNAL, PROOF, ACTIVE, OUTPUT = range(93408, 93412)
@@ -150,7 +153,8 @@ def previous_selection(graph, memory, current):
     if (restored is None or restored[0].key() != request or unpack_record(envelope[4], 1) != adopted
             or not evidence_keys(restored[1]).issubset(adopted)):
         return None
-    if restored[0].rule.kind == DETAIL and restored[0].rule.field in TARGET_DOMAINS:
+    rule = restored[0].rule
+    if rule.kind == DETAIL and any(field in TARGET_DOMAINS for field in rule.detail_fields()):
         return None
     (domain, limit), *conditions = unpack_record(active, ACTIVE)
     selection = Selection(domain, limit, tuple(Condition(*row) for row in conditions))
@@ -188,28 +192,73 @@ def _calculate(graph, request, prior, budget):
         entities = prior.entities
         if len(entities) != 1 or rule.domain not in (0, selection.domain):
             return None
-        address = entities[0], rule.field
-        value = graph.directory.get(address)
-        if value is not None:
-            reads = 2 + len(value.units)
-            return (selection, entities, (value.key,), reads) if reads <= budget else None
-        if address not in graph.facts:
+        fields = rule.detail_fields()
+        if rule.slots and any((selection.domain, field) not in graph.detail_availability for field in fields):
             return None
-        reads = 1
-    if rule.kind == DETAIL:
-        coordinates = ((rule.field, 0),)
-    else:
-        coordinates = tuple((item.field, item.lower if item.operation >= CATEGORY else 0)
-                            for item in selection.conditions)
-        if rule.kind == ORDER:
-            coordinates += ((rule.field, 0),)
-        coordinates = tuple(dict.fromkeys(coordinates))
+        witnesses, reads = _detail_evidence(graph, entities[0], fields)
+        return (selection, entities, witnesses, reads) if witnesses and reads <= budget else None
+    coordinates = tuple((item.field, item.lower if item.operation >= CATEGORY else 0)
+                        for item in selection.conditions)
+    if rule.kind == ORDER:
+        coordinates += ((rule.field, 0),)
+    coordinates = tuple(dict.fromkeys(coordinates))
     reads += len(entities) * (len(coordinates) + 1)
     if reads > budget:
         return None
     witnesses = tuple(graph.typed_witnesses[entity, field, value] if value else graph.facts[entity, field][1]
                       for entity in entities for field, value in coordinates)
     return selection, entities, witnesses, reads
+
+
+def _detail_evidence(graph, entity, fields):
+    """按原问序查同一对象的属性，缺值也计入读取预算。"""
+    witnesses, reads = [], 0
+    for field in fields:
+        address = entity, field
+        value = graph.directory.get(address)
+        if value is not None:
+            witnesses.append(value.key)
+            reads += 2 + len(value.units)
+        else:
+            fact = graph.facts.get(address)
+            if fact is not None:
+                witnesses.append(fact[1])
+            reads += 3 if fact is not None else 1
+    return tuple(witnesses), reads
+
+
+def _detail_group_surface(graph, entity, fields, witnesses, label_hash):
+    """从各字段的值和证据生成有序槽，缺值保留显式状态。"""
+    observed = {unpack_record(key, key[0])[0][1]: key for key in witnesses}
+    slots, surfaces = [], []
+    for field in fields:
+        address = entity, field
+        directory = graph.directory.get(address)
+        witness = observed.get(field)
+        status = 0
+        source_hash = label_hash
+        if witness is None:
+            units = graph.presentation[DETAIL_UNKNOWN,]
+        else:
+            source = unpack_record(witness, witness[0])[1]
+            source_hash = (int.from_bytes(bytes(source[:8]), "big") & ((1 << 63) - 1)) or 1
+            status = 1
+            if directory is None:
+                units = fixed_units(graph.facts[address][0]) + graph.presentation[field, DETAIL]
+            else:
+                separator = graph.presentation[SEPARATOR,]
+                units = tuple(unit for i, member in enumerate(directory.units)
+                              for unit in (separator if i else ()) + member)
+                if directory.partial:
+                    units += graph.presentation[DETAIL_PARTIAL,]
+                    status = 2
+        value = "".join(map(chr, units))
+        title = "".join(map(chr, graph.presentation[DETAIL_FIELD_LABEL, field]))
+        role = ObjectIdentity(OBJECT_STRUCTURE_CONCEPT, (OUTPUT, DETAIL, field))
+        filler = ObjectIdentity(OBJECT_STRUCTURE_CONCEPT, (OUTPUT, entity, field, status))
+        slots.append(ResponseSlot(role, filler, value, True, source_hash, allowed_node_kinds=(OBJECT_STRUCTURE_CONCEPT,)))
+        surfaces.append(title + value)
+    return tuple(slots), "".join(map(chr, graph.presentation[DETAIL_FIELD_SEPARATOR,])).join(surfaces)
 
 
 def _response(graph, request, prior, observation, dependencies, budget):
@@ -225,7 +274,20 @@ def _response(graph, request, prior, observation, dependencies, budget):
                         active, link, entities, pack_record(FACT, *witnesses), (reads,))
     role = ObjectIdentity(OBJECT_STRUCTURE_CONCEPT, (OUTPUT, rule.kind))
     label_hash = (int.from_bytes(bytes(graph.identity[:8]), "big") & ((1 << 63) - 1)) or 1
+    if rule.kind == DETAIL and rule.slots:
+        slots, surface = _detail_group_surface(graph, entities[0], rule.detail_fields(), witnesses, label_hash)
+    else:
+        slots, surface = _single_surface(graph, rule, entities, role, label_hash)
+    act = response_act_identity((OUTPUT, rule.kind, int(bool(entities))))
+    memory_refs = tuple(MemoryObjectRef.from_stable_key(key) for key in sorted(dependencies))
+    plan = ResponsePlan(act, (), slots, (ResponseRealization(surface, role, label_hash, len(slots)),),
+                        (proof,), scope_and_time=(PROOF, rule.kind), memory_refs=memory_refs)
+    return GenericResponseGeneration(plan, observation, (PROOF, rule.kind), tuple(map(ord, surface)),
+                                     result_proof=proof), witnesses, reads
 
+
+def _single_surface(graph, rule, entities, role, label_hash):
+    """保留既有筛选列表和单属性的槽位、来源及输出表层。"""
     def text(parts):
         return "".join(map(chr, parts))
 
@@ -251,12 +313,7 @@ def _response(graph, request, prior, observation, dependencies, budget):
                                text(units), True, label_hash, allowed_node_kinds=(OBJECT_STRUCTURE_CONCEPT,))
                   for identity, units in items)
     surface = text(intro) + text(separator).join(slot.filler_surface for slot in slots) + text(tail)
-    act = response_act_identity((OUTPUT, rule.kind, int(bool(entities))))
-    memory_refs = tuple(MemoryObjectRef.from_stable_key(key) for key in sorted(dependencies))
-    plan = ResponsePlan(act, (), slots, (ResponseRealization(surface, role, label_hash, len(slots)),),
-                        (proof,), scope_and_time=(PROOF, rule.kind), memory_refs=memory_refs)
-    return GenericResponseGeneration(plan, observation, (PROOF, rule.kind), tuple(map(ord, surface)),
-                                     result_proof=proof), witnesses, reads
+    return slots, surface
 
 
 def _current_response(graph, memory, observation, budget):
