@@ -18,8 +18,9 @@ from pure_integer_ai.experiments.trained_selection_details import (
     MAX_DETAIL_FIELDS, NEARBY_FIELDS, PROPERTY, TARGET_DOMAINS, index_detail_turns, read_directory_value,
 )
 from pure_integer_ai.experiments.trained_selection_turns import (
-    ANCHOR_NAME, LEADING_CLAUSE, MAX_LITERAL_WIDTH, NEARBY_ROLES, NEARBY_SCOPE, NEARBY_TURN, SURFACE_ROLES,
-    TRAILING_CLAUSE, TURN, index_turn_starts, read_turn, starting_turns,
+    ANCHOR_NAME, DISPLAYED_REFERENCE, DISPLAYED_SCOPE, DISPLAYED_TURN, LEADING_CLAUSE, MAX_LITERAL_WIDTH,
+    NEARBY_ROLES, NEARBY_SCOPE, NEARBY_TURN, SURFACE_ROLES, TRAILING_CLAUSE, TURN,
+    index_turn_starts, read_turn, starting_turns,
 )
 from pure_integer_ai.experiments.trained_selection_values import read_typed_forms, read_typed_values
 from pure_integer_ai.storage.integer_codec import decode_integer_tuple, encode_integer_tuple
@@ -29,7 +30,7 @@ GRAPH, FORM, RULE, REQUEST, LAYOUT, ENTITY, FACT, PRESENTATION = range(93400, 93
 LINKS = 93412
 REQUIRED_TABLES = ("form", "rule", "entity", "fact", "presentation")
 OPTIONAL_TABLES = ("links", "turns", "directory", "detail_turn",
-                   "typed_value", "typed_fact", "typed_form", "typed_alias", "nearby_turn")
+                   "typed_value", "typed_fact", "typed_form", "typed_alias", "nearby_turn", "displayed_turn")
 MAX_INPUT = 256
 MAX_VISITS = 4096
 INTRO, SEPARATOR, EMPTY, DETAIL_INTRO, DETAIL_PARTIAL = range(1, 6)
@@ -132,7 +133,7 @@ class SelectionRule:
             DETAIL: not (rule.limit or rule.direction) and (
                 (rule.field > 0 and not slots)
                 or (rule.field == 0 and 2 <= len(slots) <= MAX_DETAIL_FIELDS
-                    and len(set(slots)) == len(slots) and not set(slots).intersection(TARGET_DOMAINS))),
+                    and len(set(slots)) == len(slots))),
         }
         if (not valid.get(rule.kind) or len(gaps) != len(slots) + 1 or not any(gaps)
                 or sum(map(len, gaps)) > MAX_LITERAL_WIDTH or any(field < 1 for field in slots)):
@@ -152,17 +153,23 @@ class SelectionRequest:
     layout: tuple
     links: tuple = ()
     nearby: tuple = ()
+    subject: int = 0
+    displayed: tuple = ()
 
     def needs_previous(self):
-        """已具名的周边筛选和独立筛选以当前轮为起点。"""
-        return self.rule.kind != FIND or bool(self.nearby and not self.nearby[1])
+        """按当前义务区分具名来源和依赖前轮的对象或集合。"""
+        if self.rule.kind == FIND:
+            return bool(self.displayed or (self.nearby and not self.nearby[1]))
+        return not self.subject
 
     def key(self):
         """保留同一次读法全部条件和值位置。"""
         return pack_record(REQUEST, self.rule.key(),
                            pack_record(REQUEST, *(condition.key() for condition in self.conditions)),
                            pack_record(LAYOUT, *self.layout), *((self.links,) if self.links else ()),
-                           *((pack_record(NEARBY_SCOPE, self.nearby),) if self.nearby else ()))
+                           *((pack_record(NEARBY_SCOPE, self.nearby),) if self.nearby else ()),
+                           *((pack_record(ANCHOR_NAME, (self.subject,)),) if self.subject else ()),
+                           *((pack_record(DISPLAYED_SCOPE, self.displayed),) if self.displayed else ()))
 
 
 @dataclass(frozen=True, slots=True)
@@ -183,6 +190,7 @@ class TrainedSelectionGraph:
     typed_witnesses: dict = field(default_factory=dict)
     detail_availability: frozenset = frozenset()
     nearby_turns: tuple = ()
+    displayed_turns: tuple = ()
     _all_turns: tuple = field(init=False, repr=False, compare=False)
     _turn_starts: tuple = field(init=False, repr=False, compare=False)
     _forms_by_first: dict = field(init=False, repr=False, compare=False)
@@ -192,9 +200,10 @@ class TrainedSelectionGraph:
 
     def __post_init__(self):
         """从图内的角色和词形派生布局起点、字段位置和必要字段。"""
-        all_turns = self.turns + self.nearby_turns
+        all_turns = self.turns + self.nearby_turns + self.displayed_turns
         names, widths = defaultdict(list), defaultdict(set)
-        if self.nearby_turns:
+        if self.nearby_turns or any(role == ANCHOR_NAME for items in self.detail_turns.values()
+                                    for _, _, parts, _ in items for role, _ in parts):
             for node, (_, name) in sorted(self.entities.items()):
                 names[name].append(node)
                 widths[name[:1]].add(len(name))
@@ -263,8 +272,10 @@ class TrainedSelectionGraph:
         exact = ((rule, tuple((gap,) for gap in rule.gaps), ()) for rule in self.rules)
         legacy = ((rule, tuple(_gap_parts(rule.slots, alternatives)), identity, int(bool(identity)), ())
                   for rule, alternatives, identity in chain(exact, self.composed))
-        details = ((rule, parts, identity, 1, ())
-                   for rule, parts, identity in _detail_candidates(self.detail_turns.get(units[0], ())))
+        details_at_start = self.detail_turns.get(units[0], ())
+        named_at_start = self.detail_turns.get(0, ()) if units[:1] in self._anchor_widths else ()
+        details = ((rule, parts, identity, 1, ()) for rule, parts, identity in
+                   _detail_candidates(chain(details_at_start, named_at_start)))
         visits = 0
         matches = {}
         for rule, parts, identity, priority, scope in chain(legacy, self._find_candidates(units), details):
@@ -279,10 +290,12 @@ class TrainedSelectionGraph:
                         concrete = _bound_rule(rule, units, layout) if identity else rule
                         if concrete is None:
                             continue
-                        nearby = (*scope, anchor) if scope else ()
-                        request = SelectionRequest(concrete, conditions, layout, identity, nearby)
+                        nearby = (*scope, anchor) if len(scope) == 1 else ()
+                        subject = anchor if rule.kind == DETAIL else 0
+                        displayed = scope if len(scope) == 2 else ()
+                        request = SelectionRequest(concrete, conditions, layout, identity, nearby, subject, displayed)
                         semantic = (rule.kind, rule.domain, rule.limit, rule.field, rule.direction, conditions,
-                                    rule.slots if rule.kind == DETAIL else (), nearby)
+                                    rule.slots if rule.kind == DETAIL else (), nearby, subject, displayed)
                         if matches and semantic not in matches:
                             return None
                         rank = (priority, request.key())
@@ -299,9 +312,11 @@ class TrainedSelectionGraph:
                 elif role == ANCHOR_NAME:
                     for width in self._anchor_widths.get(units[start:start + 1], ()):
                         end = start + width
-                        if end <= len(units):
-                            stack.extend((index + 1, end, conditions, (*layout, (role, start, end)), node)
-                                         for node in self._anchor_names.get(units[start:end], ()))
+                        names = self._anchor_names.get(units[start:end], ()) if end <= len(units) else ()
+                        if rule.kind == DETAIL and (len(names) != 1 or self.entities[names[0]][0] != rule.domain):
+                            continue
+                        stack.extend((index + 1, end, conditions, (*layout, (role, start, end)), node)
+                                     for node in names)
                 elif start < len(units):
                     previous = conditions[-1] if conditions and layout[-1][0] == conditions[-1].field else None
                     for form in self._forms_by_first.get((rule.domain, role, units[start]), ()):
@@ -329,7 +344,8 @@ def _bound_rule(rule, units, layout):
     """从已完整消费的原文跨度恢复既有规则的字段和间隙。"""
     slots, gaps, cursor = [], [], 0
     for role, start, end in layout:
-        if rule.kind == FIND and role and role not in SURFACE_ROLES and role not in NEARBY_ROLES:
+        if (rule.kind == FIND and role and role not in SURFACE_ROLES
+                and role not in NEARBY_ROLES and role != DISPLAYED_REFERENCE):
             slots.append(role)
         elif rule.kind == DETAIL and rule.slots and role == PROPERTY:
             slots.append(rule.slots[len(slots)])
@@ -443,9 +459,15 @@ def read_selection_graph(path):
     if any(key[:1] != (NEARBY_TURN,) for key in nearby_keys):
         raise ValueError("邻接筛选表包含其他义务")
     nearby_turns = tuple(read_turn(key, forms, postings) for key in nearby_keys)
+    displayed_keys = records.get("displayed_turn", ())
+    if any(key[:1] != (DISPLAYED_TURN,) for key in displayed_keys):
+        raise ValueError("展示集合筛选表包含其他义务")
+    displayed_turns = tuple(read_turn(key, forms, postings) for key in displayed_keys)
     domains = {domain for domain, _ in entities.values()}
     if any(domain not in NEARBY_FIELDS or source not in ({0} | domains) for domain, _, _, _, source in nearby_turns):
         raise ValueError("邻接筛选缺少来源域或目标域")
+    if any(domain not in NEARBY_FIELDS for domain, *_ in displayed_turns):
+        raise ValueError("展示集合筛选缺少目标域")
     group_fields = {field for entries in detail_turns.values() for _, fields, _, _ in entries
                     if isinstance(fields, tuple) for field in fields}
     if group_fields and not ({(DETAIL_UNKNOWN,), (DETAIL_FIELD_SEPARATOR,)}
@@ -454,4 +476,4 @@ def read_selection_graph(path):
     return TrainedSelectionGraph(identity, dict(forms), rules, entities, facts,
                                  {key: tuple(sorted(rows)) for key, rows in postings.items()},
                                  presentation, composed, turns, directory, detail_turns, typed_witnesses,
-                                 frozenset(available), nearby_turns)
+                                 frozenset(available), nearby_turns, displayed_turns)

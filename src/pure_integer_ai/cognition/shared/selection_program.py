@@ -93,10 +93,15 @@ class Selection:
     limit: int
     conditions: tuple[Condition, ...]
     anchor: int = 0
+    pool: tuple[int, ...] = ()
+    pool_source: int = 0
 
     def __post_init__(self):
         if (self.domain < 1 or not 1 <= self.limit <= MAX_RESULTS
-                or not 1 <= len(self.conditions) <= MAX_CONDITIONS or self.anchor < 0):
+                or not 1 <= len(self.conditions) <= MAX_CONDITIONS or self.anchor < 0
+                or self.pool_source < 0 or (self.pool_source and not self.pool)
+                or (self.anchor and self.pool) or len(self.pool) > MAX_RESULTS
+                or len(set(self.pool)) != len(self.pool) or any(node < 1 for node in self.pool)):
             raise ValueError("筛选缺域、界限或条件")
 
     def revise(self, condition):

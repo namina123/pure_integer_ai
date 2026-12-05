@@ -18,11 +18,12 @@ from pure_integer_ai.experiments import trained_selection_graph
 from pure_integer_ai.experiments.trained_dialogue_memory_graph import TrainedDialogueMemoryGraph
 from pure_integer_ai.experiments.trained_response_delivery import record_generic_response_delivery
 from pure_integer_ai.experiments.trained_selection_details import (
-    ADDRESS, DETAIL_JOIN, DIRECTORY_VALUE, ENTITY_LIST, IDENTIFIER, NEARBY_RESTAURANT, PROPERTY, TELEPHONE,
-    detail_group_key, index_detail_turns, read_directory_value,
+    ADDRESS, DETAIL_JOIN, DIRECTORY_VALUE, ENTITY_LIST, IDENTIFIER, NEARBY_RESTAURANT, PROPERTY, TELEPHONE, VICINITY,
+    detail_group_key, index_detail_turns, named_detail_key, read_directory_value,
 )
 from pure_integer_ai.experiments.trained_selection_graph import (
-    DETAIL_FIELD_LABEL, DETAIL_FIELD_SEPARATOR, DETAIL_INTRO, DETAIL_UNKNOWN, EMPTY, FACT, INTRO, SEPARATOR,
+    DETAIL_FIELD_LABEL, DETAIL_FIELD_SEPARATOR, DETAIL_INTRO, DETAIL_PARTIAL, DETAIL_UNKNOWN, EMPTY, FACT, INTRO,
+    SEPARATOR,
     ConditionForm, SelectionRule, TrainedSelectionGraph,
 )
 from pure_integer_ai.experiments.trained_selection_runtime import (
@@ -30,8 +31,8 @@ from pure_integer_ai.experiments.trained_selection_runtime import (
     selection_hypothesis,
 )
 from pure_integer_ai.experiments.trained_selection_turns import (
-    ANCHOR_NAME, ANCHOR_REFERENCE, CLOSING, CONNECTOR, DOMAIN_NAME, LEADING_CLAUSE, NEARBY_CUE, OPENING,
-    REQUEST_CUE, TRAILING_CLAUSE, nearby_turn_key, read_turn, turn_key,
+    ANCHOR_NAME, ANCHOR_REFERENCE, CLOSING, CONNECTOR, DISPLAYED_REFERENCE, DOMAIN_NAME, LEADING_CLAUSE,
+    NEARBY_CUE, OPENING, REQUEST_CUE, TRAILING_CLAUSE, displayed_turn_key, nearby_turn_key, read_turn, turn_key,
 )
 from pure_integer_ai.experiments.trained_selection_values import (
     FACILITIES, TYPED_ALIAS, TYPED_FACT, TYPED_FORM, TYPED_VALUE, read_typed_forms, read_typed_values,
@@ -309,6 +310,30 @@ def test_nearby_uses_full_ordered_relation_and_keeps_revision_inside_it():
     assert _calculate(graph, query, None, 30) is None
 
 
+def _selection_turn(graph, memory, raw, expected, *, resume=False):
+    """构造已消费 O/H/E 的查询，模拟实际送达后登记。"""
+    memory.user_selection_hypothesis = partial(selection_hypothesis, graph)
+    turn = memory.append(raw, speaker_kind=1)
+    observation = memory.intake.result_for_source(turn.source).observation_ref
+    request, current = _read_input(graph, memory, observation)
+    prior = previous_selection(graph, memory, observation, for_displayed=bool(request.displayed))
+    assert (prior is not None) == resume
+    active = (current, prior.inputs) if prior is not None else (current,)
+    roots = tuple(QueryRoot(space, (space,), ROOT_EMPTY, 1) for space in (1, 3))
+    roots += tuple(QueryRoot(SPACE_MEMORY, row.observation_key, ROOT_EMPTY, 1)
+                   for group in active for row in group.observations)
+    evidence = tuple(EvidenceEntry(row.source_ref, row.hypothesis_key, space=SPACE_MEMORY,
+                                   evidence_key=row.evidence_key)
+                     for group in active for row in group.evidence)
+    state, generation, value = build_selection(graph, memory, observation,
+                                                QueryState((7,), roots=roots, evidence=evidence))
+    assert value["kind"] == 13
+    assert generation.response_plan.surface() == expected
+    generation.response_plan.stable_key()
+    record_generic_response_delivery(memory, state, generation, selection_graph=graph)
+    return request, prior
+
+
 def test_delivery_reopens_same_task_with_original_user_evidence(tmp_path):
     source = (5,) * 32
     form = ConditionForm(1, 2, GE, _units("评分"), (), _units("分以上"))
@@ -325,29 +350,71 @@ def test_delivery_reopens_same_task_with_original_user_evidence(tmp_path):
     path = tmp_path / "selection-session.sqlite3"
     projector = TrainedInputStructureProjector(())
 
-    def deliver(memory, raw, expected, *, resume=False):
-        """构造已消费 O/H/E 的查询，模拟实际送达后登记。"""
-        memory.user_selection_hypothesis = partial(selection_hypothesis, graph)
-        turn = memory.append(raw, speaker_kind=1)
-        observation = memory.intake.result_for_source(turn.source).observation_ref
-        _, current = _read_input(graph, memory, observation)
-        prior = previous_selection(graph, memory, observation)
-        assert (prior is not None) == resume
-        active = (current, prior.inputs) if prior is not None else (current,)
-        roots = tuple(QueryRoot(space, (space,), ROOT_EMPTY, 1) for space in (1, 3))
-        roots += tuple(QueryRoot(SPACE_MEMORY, row.observation_key, ROOT_EMPTY, 1)
-                       for group in active for row in group.observations)
-        evidence = tuple(EvidenceEntry(row.source_ref, row.hypothesis_key, space=SPACE_MEMORY,
-                                       evidence_key=row.evidence_key)
-                         for group in active for row in group.evidence)
-        state, generation, value = build_selection(graph, memory, observation,
-                                                    QueryState((7,), roots=roots, evidence=evidence))
-        assert value["kind"] == 13
-        assert generation.response_plan.surface() == expected
-        generation.response_plan.stable_key()
-        record_generic_response_delivery(memory, state, generation, selection_graph=graph)
+    with TrainedDialogueMemoryGraph(path, input_projector=projector) as memory:
+        _selection_turn(graph, memory, "找评分4分以上的景点。", "结果 乙、甲")
+    with TrainedDialogueMemoryGraph(path, input_projector=projector) as memory:
+        _selection_turn(graph, memory, "升序。", "结果 甲、乙", resume=True)
 
+
+def test_displayed_selection_reopens_only_visible_ordered_members_and_revises_within_them(tmp_path):
+    """核对具名列表交付、冷恢复、竞争裁决及原展示范围。"""
+    source = (7,) * 32
+    entities = {1: (2, _units("甲酒店")), **{node: (3, _units(f"餐{node}")) for node in range(2, 11)}}
+    edge = (4, 2, 3, 5, 6, 7, 8, 9, 10)
+    members = edge[:-1]
+    fields = (TELEPHONE, NEARBY_RESTAURANT)
+    directory_keys = (
+        pack_record(DIRECTORY_VALUE, (1, TELEPHONE, IDENTIFIER, 1), source, _units("010-123456")),
+        pack_record(DIRECTORY_VALUE, (1, NEARBY_RESTAURANT, ENTITY_LIST, 1), source, edge),
+    )
+    directory = dict(read_directory_value(key, entities) for key in directory_keys)
+    scoped_detail = named_detail_key(2, fields, (
+        (ANCHOR_NAME, ()), (PROPERTY, (_units("电话"),)), (DETAIL_JOIN, (_units("？"),)),
+        (VICINITY, (_units("附近"),)), (PROPERTY, (_units("餐馆"),)), (CLOSING, (_units("？"),)),
+    ))
+    available = frozenset((2, field) for field in fields)
+    forms = {(3, 1): (ConditionForm(3, 1, GE, _units("评分"), (), _units("分以上")),),
+             (0, 1): (ConditionForm(0, 1, LE, _units("评分"), (), _units("分以下")),)}
+    scores = {2: 470, 3: 410, 4: 500, 10: 520, **dict.fromkeys(range(5, 10), 390)}
+    postings = {(3, 1): tuple(sorted((value, node) for node, value in scores.items()))}
+    displayed = displayed_turn_key(3, 2, 1, 0, (
+        (DISPLAYED_REFERENCE, (_units("这些附近的餐馆"),)), (REQUEST_CUE, (_units("找"),)),
+        (1, ()), (CLOSING, (_units("。"),)),
+    ))
+    revise = SelectionRule(REVISE, 0, 0, 0, 0, (1,), (_units("改成"), _units("。")))
+    graph = TrainedSelectionGraph(
+        source, forms, (revise,), entities,
+        {(node, 1): (value, pack_record(FACT, (node, 1, value, node), source))
+         for node, value in scores.items()},
+        postings,
+        {(INTRO,): _units("结果 "), (SEPARATOR,): _units("、"), (EMPTY,): _units("暂无"),
+         (DETAIL_FIELD_SEPARATOR,): _units("。"),
+         (DETAIL_FIELD_LABEL, TELEPHONE): _units("电话："), (DETAIL_FIELD_LABEL, NEARBY_RESTAURANT): _units("周边餐馆："),
+         (DETAIL_PARTIAL,): _units("（部分条目）")},
+        directory=directory, detail_turns=index_detail_turns((scoped_detail,), available),
+        detail_availability=available, displayed_turns=(read_turn(displayed, forms, postings),),
+    )
+    path = tmp_path / "displayed-session.sqlite3"
+    named = "甲酒店电话？附近餐馆？"
+    listed = "电话：010-123456。周边餐馆：" + "、".join(f"餐{node}" for node in members) + "（部分条目）"
+    followup = "这些附近的餐馆找评分4.5分以上。"
+    projector = TrainedInputStructureProjector(())
+    assert graph.match(_units("甲酒店分店电话？附近餐馆？")) is None
+    ambiguous = replace(graph, entities={**entities, 11: (1, _units("甲酒店"))})
+    assert ambiguous.match(_units(named)) is None
+    assert _calculate(graph, graph.match(_units(followup)), None, 50) is None
     with TrainedDialogueMemoryGraph(path, input_projector=projector) as memory:
-        deliver(memory, "找评分4分以上的景点。", "结果 乙、甲")
+        request, _ = _selection_turn(graph, memory, named, listed)
+        assert request.subject == 1 and request.rule.detail_fields() == fields
     with TrainedDialogueMemoryGraph(path, input_projector=projector) as memory:
-        deliver(memory, "升序。", "结果 甲、乙", resume=True)
+        request, prior = _selection_turn(graph, memory, followup, "结果 餐4、餐2", resume=True)
+        listing, = prior.lists
+        assert (listing.source, listing.field, listing.members) == (1, NEARBY_RESTAURANT, members)
+        for options in ((), (replace(listing, domain=1),), (listing, replace(listing, source=11))):
+            assert _calculate(graph, request, replace(prior, lists=options), 50) is None
+        assert _calculate(graph, replace(request, displayed=(1, 2)), prior, 50) is None
+        omitted = graph.match(_units("这些附近的餐馆找评分5.1分以上。"))
+        assert _calculate(graph, omitted, prior, 50)[1] == ()
+    with TrainedDialogueMemoryGraph(path, input_projector=projector) as memory:
+        _, prior = _selection_turn(graph, memory, "改成评分4.2分以下。", "结果 餐3、餐5", resume=True)
+        assert prior.selection.pool == members and prior.entities == (4, 2)

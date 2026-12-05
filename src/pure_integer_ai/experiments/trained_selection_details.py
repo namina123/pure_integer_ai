@@ -8,13 +8,14 @@ from pure_integer_ai.cognition.shared.selection_program import MAX_RESULTS
 from pure_integer_ai.cognition.shared.unicode_representation import validate_unicode_scalars
 from pure_integer_ai.cognition.understanding.query_open_roles import pack_record, unpack_record
 from pure_integer_ai.experiments.trained_selection_turns import (
-    CLOSING, CONNECTOR, DOMAIN_NAME, MAX_LITERAL_WIDTH, MEMBER, OPENING, REQUEST_CUE,
+    ANCHOR_NAME, CLOSING, CONNECTOR, DOMAIN_NAME, MAX_LITERAL_WIDTH, MEMBER, OPENING, REQUEST_CUE,
 )
 from pure_integer_ai.storage.integer_codec import encode_integer_tuple
 
 
 DETAIL_TURN, DIRECTORY_VALUE, REFERENCE, PROPERTY, QUESTION, VICINITY = range(93425, 93431)
 DETAIL_GROUP, DETAIL_JOIN = 93435, 93436
+NAMED_DETAIL, DISPLAYED_LIST = 93442, 93446
 MAX_DETAIL_FIELDS = 4
 ADDRESS, TELEPHONE, HOURS, HOTEL_TYPE, DISHES, NEARBY_ATTRACTION, NEARBY_HOTEL, NEARBY_RESTAURANT, DURATION, SUBWAY = range(5, 15)
 TEXT, IDENTIFIER, WORD_LIST, ENTITY_LIST = range(1, 5)
@@ -39,6 +40,32 @@ def detail_group_key(domain, fields, parts):
                        *(pack_record(MEMBER, (role,), *words) for role, words in parts))
 
 
+def named_detail_key(domain, fields, parts):
+    """把具名来源及逐字段义务写入整数读法。"""
+    return pack_record(NAMED_DETAIL, (domain, *fields),
+                       *(pack_record(MEMBER, (role,), *words) for role, words in parts))
+
+
+def named_detail_scope(roles, fields, property_roles=(PROPERTY,)):
+    """每个列表字段由本分句或相邻同类列表的共享邻接词授权。"""
+    clauses, start = [], 0
+    for index, role in enumerate((*roles, DETAIL_JOIN)):
+        if role == DETAIL_JOIN:
+            clauses.append(roles[start:index])
+            start = index + 1
+    if (len(clauses) != len(fields) or roles.count(ANCHOR_NAME) != 1 or ANCHOR_NAME not in clauses[0]
+            or any(sum(role in property_roles for role in clause) != 1 for clause in clauses)):
+        return False
+    nearby = False
+    for clause, field in zip(clauses, fields, strict=True):
+        is_list = field in TARGET_DOMAINS
+        cues = clause.count(VICINITY)
+        if cues > 1 or (cues and not is_list) or (is_list and not (cues or nearby)):
+            return False
+        nearby = is_list
+    return True
+
+
 def joined_properties(roles, property_roles):
     """检查连接成员恰好分隔属性，且每对连续属性都有连接。"""
     positions = tuple(index for index, role in enumerate(roles) if role in property_roles)
@@ -50,11 +77,15 @@ def joined_properties(roles, property_roles):
 def read_detail_turn(key, available):
     """读取原有单字段布局或带显式连接的多字段布局。"""
     group = key[:1] == (DETAIL_GROUP,)
-    (domain, *fields), *members = unpack_record(key, DETAIL_GROUP if group else DETAIL_TURN)
-    roles_allowed = DETAIL_ROLES | {DETAIL_JOIN} if group else DETAIL_ROLES
+    named = key[:1] == (NAMED_DETAIL,)
+    (domain, *fields), *members = unpack_record(key, NAMED_DETAIL if named else DETAIL_GROUP if group else DETAIL_TURN)
+    roles_allowed = DETAIL_ROLES | {DETAIL_JOIN} if group or named else DETAIL_ROLES
     parts = []
     for member in members:
         (role,), *words = unpack_record(member, MEMBER)
+        if named and role == ANCHOR_NAME and not words:
+            parts.append((role, ()))
+            continue
         if (role not in roles_allowed or not words or words != sorted(set(words))
                 or any(not 1 <= len(word) <= MAX_LITERAL_WIDTH for word in words)):
             raise ValueError("续问布局词形不规范")
@@ -65,14 +96,17 @@ def read_detail_turn(key, available):
     valid_fields = (2 <= len(fields) <= MAX_DETAIL_FIELDS and len(set(fields)) == len(fields)
                     and not set(fields).intersection(TARGET_DOMAINS)
                     and joined_properties(roles, (PROPERTY,))) if group else len(fields) == 1
+    if named:
+        valid_fields = (domain > 0 and 1 <= len(fields) <= MAX_DETAIL_FIELDS and len(set(fields)) == len(fields)
+                        and bool(set(fields).intersection(TARGET_DOMAINS)) and named_detail_scope(roles, fields))
     if (not valid_fields or any((domain, field) not in available for field in fields)
             or roles.count(PROPERTY) != len(fields)
             or (group and VICINITY in roles)
-            or roles.count(DOMAIN_NAME) != bool(domain)
+            or roles.count(DOMAIN_NAME) != (bool(domain) and not named)
             or roles.count(REFERENCE) + roles.count(DOMAIN_NAME) > 1
-            or sum(max(map(len, words)) for _, words in parts) > MAX_LITERAL_WIDTH):
+            or sum(max(map(len, words), default=0) for _, words in parts) > MAX_LITERAL_WIDTH):
         raise ValueError("续问缺少独立属性或合法作用域")
-    return domain, tuple(fields) if group else fields[0], tuple(parts), tuple(sha256(encode_integer_tuple(key)).digest())
+    return domain, tuple(fields) if len(fields) > 1 else fields[0], tuple(parts), tuple(sha256(encode_integer_tuple(key)).digest())
 
 
 def index_detail_turns(keys, available):
@@ -80,7 +114,9 @@ def index_detail_turns(keys, available):
     index = defaultdict(list)
     for key in keys:
         detail = read_detail_turn(key, available)
-        for first in sorted({word[0] for word in detail[2][0][1]}):
+        role, words = detail[2][0]
+        initials = (0,) if role == ANCHOR_NAME else {word[0] for word in words}
+        for first in sorted(initials):
             index[first].append(detail)
     return dict(index)
 
@@ -93,6 +129,10 @@ class DirectoryValue:
     units: tuple
     partial: bool
     targets: tuple = ()
+
+    def presented_targets(self):
+        """按生成器采用的序和数量恢复实际可展示的目录节点。"""
+        return tuple(node for node in self.targets if node)[:len(self.units)]
 
 
 def read_directory_value(key, entities):

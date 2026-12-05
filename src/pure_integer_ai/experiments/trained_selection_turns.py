@@ -15,6 +15,7 @@ LEADING_CLAUSE, TRAILING_CLAUSE = 93423, 93424
 SURFACE_ROLES = range(OPENING, TRAILING_CLAUSE + 1)
 NEARBY_TURN, NEARBY_CUE, ANCHOR_NAME, ANCHOR_REFERENCE, NEARBY_SCOPE = range(93437, 93442)
 NEARBY_ROLES = frozenset((NEARBY_CUE, ANCHOR_NAME, ANCHOR_REFERENCE))
+DISPLAYED_TURN, DISPLAYED_REFERENCE, DISPLAYED_SCOPE = range(93443, 93446)
 MAX_TURN_PARTS = 24
 MAX_PART_WIDTH = 24
 MAX_LITERAL_WIDTH = 96
@@ -60,14 +61,27 @@ def nearby_turn_key(domain, limit, source_domain, parts):
                        *(pack_record(MEMBER, (role,), *words) for role, words in parts))
 
 
+def displayed_turn_key(domain, limit, relation, count, parts):
+    """保存对上轮展示集合的引用义务、显式数量和原序条件。"""
+    return pack_record(DISPLAYED_TURN, (domain, limit, relation, count),
+                       *(pack_record(MEMBER, (role,), *words) for role, words in parts))
+
+
 def read_turn(key, forms, postings):
     """核对完整请求所需的域名、算子、可查询字段和规范有序词形。"""
-    nearby = key[:1] == (NEARBY_TURN,)
-    header, *members = unpack_record(key, NEARBY_TURN if nearby else TURN)
+    tag = key[0] if key else 0
+    nearby, displayed = tag == NEARBY_TURN, tag == DISPLAYED_TURN
+    if tag not in (TURN, NEARBY_TURN, DISPLAYED_TURN):
+        raise ValueError("筛选话轮身份不合法")
+    header, *members = unpack_record(key, tag)
     domain, limit, *source = header
-    if len(source) != nearby:
+    if len(source) != int(nearby) + 2 * int(displayed):
         raise ValueError("筛选话轮缺少合法的来源域")
-    surface_roles = frozenset(SURFACE_ROLES) | NEARBY_ROLES if nearby else SURFACE_ROLES
+    surface_roles = frozenset(SURFACE_ROLES)
+    if nearby:
+        surface_roles |= NEARBY_ROLES
+    if displayed:
+        surface_roles |= {DISPLAYED_REFERENCE}
     parts = []
     edge_positions = {LEADING_CLAUSE: 0, TRAILING_CLAUSE: len(members) - 1}
     for index, member in enumerate(members):
@@ -89,7 +103,8 @@ def read_turn(key, forms, postings):
     roles = {role for role, choices in parts if choices}
     if (domain < 1 or not 1 <= limit <= MAX_RESULTS
             or not 1 <= sum(not words and role != ANCHOR_NAME for role, words in parts) <= MAX_CONDITIONS
-            or not {DOMAIN_NAME, REQUEST_CUE} <= roles or len(parts) > MAX_TURN_PARTS
+            or not {DISPLAYED_REFERENCE if displayed else DOMAIN_NAME, REQUEST_CUE} <= roles
+            or len(parts) > MAX_TURN_PARTS
             or sum(max(map(len, words), default=0) for _, words in parts) > MAX_LITERAL_WIDTH):
         raise ValueError("筛选话轮缺少完整义务或超出结构宽度")
     if nearby:
@@ -99,4 +114,7 @@ def read_turn(key, forms, postings):
                 or (anchors and anchors[0] + 1 != sequence.index(NEARBY_CUE))
                 or (source[0] and ANCHOR_REFERENCE not in roles)):
             raise ValueError("筛选话轮缺少唯一邻接义务或相邻来源角色")
+    if displayed and (source[0] not in (0, 1) or not 0 <= source[1] <= MAX_RESULTS
+                      or sum(role == DISPLAYED_REFERENCE for role, _ in parts) != 1):
+        raise ValueError("已展示集合缺少唯一引用或合法约束")
     return domain, limit, tuple(parts), tuple(sha256(encode_integer_tuple(key)).digest()), *source
