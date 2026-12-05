@@ -202,14 +202,10 @@ def align_request(graph, raw, domain, source, name, conditions, course):
     return 3 if plural else 1, source_scope, parts
 
 
-def _observations(dialogues, graph, lookup):
-    """核对后轮交付对象、当前条件及完整邻接边，再提出布局见证。"""
+def grounded_requests(dialogues, graph, lookup, stats):
+    """以目录条件、邻接边和前后轮对象核对可用训练见证。"""
     names = {(domain, word): entity for entity, (domain, word) in graph.entities.items()}
     appearances = Counter(word for _, word in graph.entities.values())
-    courses = {(domain, source): member_course(domain, source)
-               for domain in AREA_NAMES for source in (0, *AREA_NAMES)}
-    stats = Counter()
-    records = []
     for family, dialogue in sorted(dialogues.items()):
         messages = dialogue["messages"]
         for number, row in enumerate(messages[:-1]):
@@ -240,12 +236,23 @@ def _observations(dialogues, graph, lookup):
             else:
                 anchor = 0
             stats[kind, "grounded"] += 1
-            aligned = align_request(graph, row["content"], domain, source, name, conditions, courses[domain, source])
-            if aligned is None:
-                continue
-            limit, scope, parts = aligned
-            records.append((family, number, domain, limit, kind, scope, anchor, entity, parts))
-            stats[kind, "aligned"] += 1
+            yield family, number, kind, anchor, entity, domain, source, name, conditions, row["content"]
+
+
+def _observations(dialogues, graph, lookup):
+    """对齐通过目录及前后轮对象核验的原话。"""
+    courses = {(domain, source): member_course(domain, source)
+               for domain in AREA_NAMES for source in (0, *AREA_NAMES)}
+    stats = Counter()
+    records = []
+    for family, number, kind, anchor, entity, domain, source, name, conditions, raw in grounded_requests(
+            dialogues, graph, lookup, stats):
+        aligned = align_request(graph, raw, domain, source, name, conditions, courses[domain, source])
+        if aligned is None:
+            continue
+        limit, scope, parts = aligned
+        records.append((family, number, domain, limit, kind, scope, anchor, entity, parts))
+        stats[kind, "aligned"] += 1
     return tuple(records), stats
 
 
