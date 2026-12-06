@@ -97,6 +97,17 @@ def test_property_clauses_compose_ordered_fields_and_share_only_observed_scope()
     available = fields | {(0, NEARBY_HOTEL), (2, NEARBY_HOTEL)}
     assert replace(graph, detail_availability=available, property_clauses=index_property_clauses(
         (*clauses, competing), links, available)).match(_units(raw)) is None
+    forms = {(2, 1): (ConditionForm(2, 1, GE, _units("评分多少"), (), (), (450,)),)}
+    postings = {(2, 1): ((450, 1),)}
+    extension = displayed_turn_key(2, 1, 0, 0, (
+        (DISPLAYED_REFERENCE, (_units("甲酒店"),)), (1, ()), (REQUEST_CUE, (_units("、周边餐馆呢、景点"),)),
+    ))
+    extended = replace(graph, forms=forms, postings=postings,
+                       displayed_extensions=(read_turn(extension, forms, postings),))
+    assert replace(extended, property_clauses=None).match(_units(raw)).displayed == (0, 0)
+    assert extended.match(_units(raw)).key() == request.key()
+    assert replace(extended, detail_availability=available, property_clauses=index_property_clauses(
+        (*clauses, competing), links, available)).match(_units(raw)) is None
     duplicate = replace(graph, entities={**entities, 10: (3, _units("甲酒店"))})
     assert duplicate.match(_units(raw)) is None
 
@@ -496,6 +507,17 @@ def test_displayed_selection_reopens_only_visible_ordered_members_and_revises_wi
     named = "甲酒店电话？附近餐馆？"
     listed = "电话：010-123456。周边餐馆：" + "、".join(f"餐{node}" for node in members) + "（部分条目）"
     followup = "这些附近的餐馆找评分4.5分以上。"
+    counted = displayed_turn_key(3, 2, 0, 2, (
+        (DISPLAYED_REFERENCE, (_units("这两家餐馆"),)), (REQUEST_CUE, (_units("找"),)),
+        (1, ()), (CLOSING, (_units("。"),)),
+    ))
+    old_read = graph.match(_units(followup))
+    graph = replace(graph, displayed_extensions=(read_turn(counted, forms, postings),))
+    assert graph.match(_units(followup)).key() == old_read.key()
+    counted_read = graph.match(_units("这两家餐馆找评分4.5分以上。"))
+    assert counted_read.displayed == (0, 2)
+    assert graph.match(_units("这两家酒店找评分4.5分以上。")) is None
+    assert _calculate(graph, counted_read, None, 50) is None
     projector = TrainedInputStructureProjector(())
     assert graph.match(_units("甲酒店分店电话？附近餐馆？")) is None
     ambiguous = replace(graph, entities={**entities, 11: (1, _units("甲酒店"))})
@@ -511,6 +533,10 @@ def test_displayed_selection_reopens_only_visible_ordered_members_and_revises_wi
         for options in ((), (replace(listing, domain=1),), (listing, replace(listing, source=11))):
             assert _calculate(graph, request, replace(prior, lists=options), 50) is None
         assert _calculate(graph, replace(request, displayed=(1, 2)), prior, 50) is None
+        assert _calculate(graph, counted_read, prior, 50) is None
+        pair = replace(listing, members=(4, 2))
+        assert _calculate(graph, counted_read, replace(prior, lists=(pair,)), 50)[1] == (4, 2)
+        assert _calculate(graph, counted_read, replace(prior, lists=(listing, pair)), 50) is None
         omitted = graph.match(_units("这些附近的餐馆找评分5.1分以上。"))
         assert _calculate(graph, omitted, prior, 50)[1] == ()
     with TrainedDialogueMemoryGraph(path, input_projector=projector) as memory:

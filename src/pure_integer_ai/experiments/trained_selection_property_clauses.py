@@ -128,7 +128,7 @@ def _clause_matches(clauses, units, start, names, widths, entities, remaining, *
 
 
 def match_property_clauses(graph, units, remaining):
-    """拼接已获证的分句及连接，保留原序与完整读法竞争。"""
+    """拼接已获证的分句及连接，竞争时返回零预算以结束整轮读取。"""
     clauses = graph.property_clauses
     source = graph._anchor_names, graph._anchor_widths, graph.entities
     heads, remaining = _clause_matches(clauses, units, 0, *source, remaining)
@@ -139,7 +139,7 @@ def match_property_clauses(graph, units, remaining):
     continuations = {}
     while agenda:
         if remaining <= 0:
-            return None
+            return None, 0
         remaining -= 1
         end, domain, subject, fields, signature, asks, spans, proof = agenda.pop()
         if end == len(units):
@@ -150,7 +150,7 @@ def match_property_clauses(graph, units, remaining):
                 semantic = domain, subject, fields
                 candidate = semantic, spans, pack_record(PROPERTY_CHAIN, *proof)
                 if result and result[0] != semantic:
-                    return None
+                    return None, 0
                 if result is None or candidate < result:
                     result = candidate
             continue
@@ -165,10 +165,10 @@ def match_property_clauses(graph, units, remaining):
                 continuations[address], remaining = _clause_matches(
                     clauses, units, start, *source, remaining, signature=following)
                 if remaining <= 0:
-                    return None
+                    return None, 0
             for stop, clause, tail, _ in continuations[address]:
                 if clause.field not in fields and (domain, clause.field) in graph.detail_availability:
                     agenda.append((stop, domain, subject, (*fields, clause.field), following,
                                    asks or question or following[2], (*spans, (DETAIL_JOIN, end, start), *tail),
                                    (*proof, bridge, clause.identity)))
-    return result
+    return result, remaining

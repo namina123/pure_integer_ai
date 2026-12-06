@@ -36,7 +36,8 @@ LINKS = 93412
 REQUIRED_TABLES = ("form", "rule", "entity", "fact", "presentation")
 OPTIONAL_TABLES = ("links", "turns", "directory", "detail_turn",
                    "typed_value", "typed_fact", "typed_form", "typed_alias", "nearby_turn", "displayed_turn",
-                   "condition_group", "condition_binding", "compound_detail", "property_clause", "property_link")
+                   "condition_group", "condition_binding", "compound_detail", "property_clause", "property_link",
+                   "displayed_extension", "displayed_condition_group", "displayed_condition_binding")
 MAX_INPUT = 256
 MAX_VISITS = 4096
 INTRO, SEPARATOR, EMPTY, DETAIL_INTRO, DETAIL_PARTIAL = range(1, 6)
@@ -200,9 +201,11 @@ class TrainedSelectionGraph:
     condition_turns: tuple = ()
     compound_details: dict = field(default_factory=dict)
     property_clauses: PropertyClauses | None = None
+    displayed_extensions: tuple = ()
     _all_turns: tuple = field(init=False, repr=False, compare=False)
     _turn_starts: tuple = field(init=False, repr=False, compare=False)
     _condition_starts: tuple = field(init=False, repr=False, compare=False)
+    _displayed_extension_starts: tuple = field(init=False, repr=False, compare=False)
     _forms_by_first: dict = field(init=False, repr=False, compare=False)
     _turn_requirements: dict = field(init=False, repr=False, compare=False)
     _anchor_names: dict = field(init=False, repr=False, compare=False)
@@ -224,6 +227,8 @@ class TrainedSelectionGraph:
         initials = tuple(sorted(widths))
         object.__setattr__(self, "_turn_starts", index_turn_starts(all_turns, self.forms, initials))
         object.__setattr__(self, "_condition_starts", index_turn_starts(self.condition_turns, self.forms, initials))
+        object.__setattr__(self, "_displayed_extension_starts",
+                           index_turn_starts(self.displayed_extensions, self.forms))
         indexed = defaultdict(list)
         for (domain, field_id), group in self.forms.items():
             for form in group:
@@ -235,7 +240,7 @@ class TrainedSelectionGraph:
                 tuple(sorted({role for role, words in parts if not words and role != ANCHOR_NAME})),
                 tuple(dict.fromkeys(words for _, words in parts if words and words[0])),
             )
-            for _, _, parts, identity, *_ in chain(all_turns, self.condition_turns)
+            for _, _, parts, identity, *_ in chain(all_turns, self.condition_turns, self.displayed_extensions)
         }
         object.__setattr__(self, "_turn_requirements", requirements)
 
@@ -303,12 +308,15 @@ class TrainedSelectionGraph:
             request, remaining = self._match_candidates(
                 units, self._detail_candidates(units, self.compound_details), remaining)
         if request is None and remaining and self.property_clauses is not None:
-            read = match_property_clauses(self, units, remaining)
+            read, remaining = match_property_clauses(self, units, remaining)
             if read is not None:
                 (domain, subject, fields), spans, proof = read
                 rule = _bound_rule(SelectionRule(DETAIL, domain, 0, 0, 0, fields, ()), units, spans)
                 if rule is not None:
                     request = SelectionRequest(rule, (), spans, proof, subject=subject)
+        if request is None and remaining and self.displayed_extensions:
+            extensions = self._find_candidates(units, self.displayed_extensions, self._displayed_extension_starts)
+            request, _ = self._match_candidates(units, extensions, remaining)
         return request
 
     def _match_candidates(self, units, candidates, remaining):
@@ -509,10 +517,17 @@ def read_selection_graph(path):
     if any(key[:1] != (DISPLAYED_TURN,) for key in displayed_keys):
         raise ValueError("展示集合筛选表包含其他义务")
     displayed_turns = tuple(read_turn(key, forms, postings) for key in displayed_keys)
+    extension_keys = records.get("displayed_extension", ())
+    if any(key[:1] != (DISPLAYED_TURN,) for key in extension_keys):
+        raise ValueError("集合扩展表包含其他义务")
+    extensions = tuple(read_turn(key, forms, postings) for key in extension_keys)
+    extended_groups = read_condition_bindings(
+        tuple(zip(extension_keys, extensions, strict=True)), records.get("displayed_condition_group", ()),
+        records.get("displayed_condition_binding", ()), forms, postings)
     domains = {domain for domain, _ in entities.values()}
     if any(domain not in NEARBY_FIELDS or source not in ({0} | domains) for domain, _, _, _, source in nearby_turns):
         raise ValueError("邻接筛选缺少来源域或目标域")
-    if any(domain not in NEARBY_FIELDS for domain, *_ in displayed_turns):
+    if any(domain not in NEARBY_FIELDS for domain, *_ in chain(displayed_turns, extensions)):
         raise ValueError("展示集合筛选缺少目标域")
     base_keys = chain(records.get("turns", ()), nearby_keys, displayed_keys)
     base_turns = (*turns, *nearby_turns, *displayed_turns)
@@ -531,4 +546,4 @@ def read_selection_graph(path):
                                  {key: tuple(sorted(rows)) for key, rows in postings.items()},
                                  presentation, composed, turns, directory, detail_turns, typed_witnesses,
                                  frozenset(available), nearby_turns, displayed_turns, condition_turns,
-                                 compound_details, property_clauses)
+                                 compound_details, property_clauses, tuple(dict.fromkeys((*extensions, *extended_groups))))
