@@ -60,11 +60,11 @@ def named_detail_scope(roles, fields, property_roles=(PROPERTY,)):
             and _list_clauses(roles, fields, property_roles))
 
 
-def compound_detail_scope(roles, fields, domain, property_roles=(PROPERTY,)):
+def compound_detail_scope(roles, fields, domain, property_roles=(PROPERTY,), *, allow_single=False):
     """核对唯一来源角色、领域约束及各列表分句的邻接作用域。"""
     source_roles = sum(roles.count(role) for role in (ANCHOR_NAME, DOMAIN_NAME, REFERENCE))
     if (source_roles > 1 or bool(domain) != (ANCHOR_NAME in roles or DOMAIN_NAME in roles)
-            or not 2 <= len(fields) <= MAX_DETAIL_FIELDS or len(set(fields)) != len(fields)
+            or not (1 if allow_single else 2) <= len(fields) <= MAX_DETAIL_FIELDS or len(set(fields)) != len(fields)
             or not any(field in TARGET_DOMAINS for field in fields)):
         return False
     if ANCHOR_NAME in roles:

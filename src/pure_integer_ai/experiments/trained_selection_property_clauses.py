@@ -11,7 +11,7 @@ from pure_integer_ai.experiments.trained_selection_details import (
     compound_detail_scope, read_detail_members,
 )
 from pure_integer_ai.experiments.trained_selection_turns import (
-    ANCHOR_NAME, DOMAIN_NAME, MAX_LITERAL_WIDTH, MAX_PART_WIDTH, MAX_TURN_PARTS, MEMBER,
+    ANCHOR_NAME, CLOSING, DOMAIN_NAME, MAX_LITERAL_WIDTH, MAX_PART_WIDTH, MAX_TURN_PARTS, MEMBER,
 )
 from pure_integer_ai.storage.integer_codec import encode_integer_tuple
 
@@ -71,7 +71,7 @@ def index_property_clauses(keys, links, available):
         typed = any(role in (ANCHOR_NAME, DOMAIN_NAME) for role in sources)
         nearby = roles.count(VICINITY)
         if (asks not in (0, 1) or (domain, field) not in available or len(sources) > 1
-                or bool(domain) != typed or roles.count(PROPERTY) != 1 or nearby > 1
+                or bool(domain) != typed or roles.count(PROPERTY) != 1 or nearby > 1 or CLOSING in roles[:-1]
                 or (nearby and field not in TARGET_DOMAINS) or len(parts) > MAX_TURN_PARTS
                 or sum(max(map(len, words), default=0) for _, words in parts) > MAX_LITERAL_WIDTH):
             raise ValueError("分句字段、来源或邻接约束不完整")
@@ -127,9 +127,8 @@ def _clause_matches(clauses, units, start, names, widths, entities, remaining, *
     return tuple(matches), remaining
 
 
-def match_property_clauses(graph, units, remaining):
+def match_property_clauses(graph, clauses, units, remaining, *, allow_single=False):
     """拼接已获证的分句及连接，竞争时返回零预算以结束整轮读取。"""
-    clauses = graph.property_clauses
     source = graph._anchor_names, graph._anchor_widths, graph.entities
     heads, remaining = _clause_matches(clauses, units, 0, *source, remaining)
     agenda = [(end, clause.domain, subject, (clause.field,), clause.signature, clause.signature[2], spans,
@@ -146,7 +145,7 @@ def match_property_clauses(graph, units, remaining):
             roles = tuple(role for role, _, _ in spans)
             literal = sum(right - left for role, left, right in spans if role != PROPERTY)
             if (asks and literal <= MAX_LITERAL_WIDTH and len(spans) <= MAX_TURN_PARTS
-                    and compound_detail_scope(roles, fields, domain)):
+                    and compound_detail_scope(roles, fields, domain, allow_single=allow_single)):
                 semantic = domain, subject, fields
                 candidate = semantic, spans, pack_record(PROPERTY_CHAIN, *proof)
                 if result and result[0] != semantic:

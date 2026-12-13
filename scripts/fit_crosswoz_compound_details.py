@@ -49,7 +49,7 @@ def _question(role, word):
     return _is_request(role, word) or (role == DETAIL_JOIN and any(unit in (63, 65311) for unit in word))
 
 
-def _align(raw, domain, name, required, lexicon):
+def _align(raw, domain, name, required, lexicon, *, include_single=False, local_endings=False):
     """消费整轮原话，保持唯一来源和不竞争的字段原序。"""
     if not 1 <= len(raw) <= 180 or any(marker in raw for marker in SCOPE):
         return None
@@ -64,7 +64,8 @@ def _align(raw, domain, name, required, lexicon):
         roles = tuple(part[0] for part in parts)
         if start == len(raw):
             scope = domain if ANCHOR_NAME in roles or DOMAIN_NAME in roles else 0
-            if (len(fields) == len(required) and compound_detail_scope(roles, fields, scope, required)
+            if (len(fields) == len(required)
+                    and compound_detail_scope(roles, fields, scope, required, allow_single=include_single)
                     and any(_question(PROPERTY if role in required else role, word)
                             for role, _, _, word in parts)):
                 matches.append((scope, fields, parts))
@@ -72,7 +73,7 @@ def _align(raw, domain, name, required, lexicon):
         if len(parts) >= MAX_TURN_PARTS:
             continue
         if name and start == left:
-            if not set(roles).intersection(SOURCE_ROLES):
+            if not set(roles).intersection(SOURCE_ROLES) and roles[-1:] != (CLOSING,):
                 agenda.append((right, (*parts, (ANCHOR_NAME, left, right, ())), fields))
             continue
         for role, word in lexicon.get(raw[start], ()):
@@ -80,7 +81,8 @@ def _align(raw, domain, name, required, lexicon):
             if (not raw.startswith(word, start) or start < left < end or role in fields
                     or (role in SOURCE_ROLES and (name or set(roles).intersection(SOURCE_ROLES)))
                     or (role == OPENING and any(item != OPENING for item in roles))
-                    or (role == CLOSING and end != len(raw))
+                    or (roles[-1:] == (CLOSING,) and role != DETAIL_JOIN)
+                    or (role == CLOSING and end != len(raw) and not local_endings)
                     or (role == DETAIL_JOIN and len(fields) != 1 + roles.count(DETAIL_JOIN))):
                 continue
             ordered = (*fields, role) if role in required else fields
@@ -113,7 +115,7 @@ def _missing(slot, field, area, value, reply):
     return ()
 
 
-def observe(dialogues, graph, catalog):
+def observe(dialogues, graph, catalog, *, course_for=course, include_single=False, local_endings=False):
     """收集原序布局、逐字段见证和区分不齐备的分母。"""
     names = {(domain, word): node for node, (domain, word) in graph.entities.items()}
     copies = Counter(word for _, word in graph.entities.values())
@@ -127,7 +129,8 @@ def observe(dialogues, graph, catalog):
             if (item["role"], reply["role"]) != ("usr", "sys"):
                 continue
             requests = {slot for act, _, slot, _ in item["dialog_act"] if act == "Request"}
-            if len(requests) < 2 or not any(FIELD_IDS.get(slot) in TARGET_DOMAINS for slot in requests):
+            if (len(requests) < (1 if include_single else 2)
+                    or not any(FIELD_IDS.get(slot) in TARGET_DOMAINS for slot in requests)):
                 continue
             stats["eligible"] += 1
             node = delivered(messages[turn - 1], names) if turn else 0
@@ -151,6 +154,10 @@ def observe(dialogues, graph, catalog):
                 directory = graph.directory.get((node, field))
                 fact = graph.facts.get((node, field))
                 if field in answers and (directory is not None or fact is not None):
+                    if include_single and field in TARGET_DOMAINS and any(
+                            names.get((TARGET_DOMAINS[field], units(label))) not in directory.targets
+                            for label in answers[field]):
+                        continue
                     key = directory.key if directory is not None else fact[1]
                     field_support[field] = 1, key
                 elif directory is None and fact is None:
@@ -160,7 +167,8 @@ def observe(dialogues, graph, catalog):
             if len(field_support) != len(slots):
                 stats["unverified"] += 1
                 continue
-            if not any(status for status, _ in field_support.values()):
+            if not any(status and (not include_single or field in TARGET_DOMAINS)
+                       for field, (status, _) in field_support.items()):
                 stats["all_missing"] += 1
                 continue
             raw = item["content"]
@@ -168,8 +176,9 @@ def observe(dialogues, graph, catalog):
             stats["grounded/named" if named else "grounded/carried"] += 1
             address = area, slots
             if address not in courses:
-                courses[address] = course(area, slots)
-            match = _align(raw, domain, named, frozenset(field_support), courses[address])
+                courses[address] = course_for(area, slots)
+            match = _align(raw, domain, named, frozenset(field_support), courses[address],
+                           include_single=include_single, local_endings=local_endings)
             if match is None:
                 continue
             scope, fields, parts = match

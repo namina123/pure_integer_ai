@@ -127,16 +127,17 @@ def _clause_variants(parts, single):
             yield (*parts[:-1], (role, start, end - 1, word[:-1])) if len(word) > 1 else parts[:-1]
 
 
-def _context(scope, field, roles, force, index):
+def _context(scope, field, roles, force, index, share_list_questions):
     """属性和询问词按字段取证，带领域指称保持同域。"""
     role = roles[index]
-    binding = field if role in (PROPERTY, QUESTION) else scope if role == DOMAIN_NAME else 0
+    typed_question = role == QUESTION and not (share_list_questions and field in TARGET_DOMAINS)
+    binding = field if role == PROPERTY or typed_question else scope if role == DOMAIN_NAME else 0
     before = roles[index - 1] if index else 0
     after = roles[index + 1] if index + 1 < len(roles) else 0
     return role, binding, before, after, force[index]
 
 
-def fit(groups, singles):
+def fit(groups, singles, *, share_list_questions=False):
     """分别采用分句结构、位置词形及有方向的并列连接。"""
     layouts, members, bridges = defaultdict(set), defaultdict(lambda: defaultdict(set)), defaultdict(set)
     observed = [row for clauses, _ in groups for row in clauses]
@@ -149,14 +150,14 @@ def fit(groups, singles):
             layouts[layout].add(witness)
             for index, (_, _, _, word) in enumerate(parts):
                 if word:
-                    members[_context(*layout, index)][word].add(witness)
+                    members[_context(*layout, index, share_list_questions)][word].add(witness)
     adopted, signatures = {}, set()
     for (scope, field, roles, force), witnesses in sorted(layouts.items()):
         size = _support(witnesses)
         if min(size) < ORDINARY_SUPPORT:
             continue
         options = tuple(tuple((word, *support) for word, rows in sorted(
-            members[_context(scope, field, roles, force, index)].items())
+            members[_context(scope, field, roles, force, index, share_list_questions)].items())
             if min(support := _support(rows)) >= ORDINARY_SUPPORT) if role != ANCHOR_NAME else ()
             for index, role in enumerate(roles))
         if any(role != ANCHOR_NAME and not choices for role, choices in zip(roles, options, strict=True)):

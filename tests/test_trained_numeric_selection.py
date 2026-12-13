@@ -465,6 +465,55 @@ def test_delivery_reopens_same_task_with_original_user_evidence(tmp_path):
         _selection_turn(graph, memory, "升序。", "结果 甲、乙", resume=True)
 
 
+def test_single_directory_clause_delivers_a_list_for_cold_followup(tmp_path):
+    """单分句与并列请求使用同一列表证明，重启后只在展示成员中求交。"""
+    source = (7,) * 32
+    field = NEARBY_RESTAURANT
+    utterance = "甲酒店附近有哪些餐馆呢？"
+    members = (3, 2)
+    entities = {node: (domain, _units(name))
+                for node, domain, name in ((1, 2, "甲酒店"), (2, 3, "乙餐馆"), (3, 3, "丙餐馆"), (4, 3, "丁餐馆"))}
+    directory = dict((read_directory_value(
+        pack_record(DIRECTORY_VALUE, (1, field, ENTITY_LIST, 1), source, members), entities),))
+    clause = property_clause_key(2, field, 1, (
+        (ANCHOR_NAME, ()), (VICINITY, (_units("附近"),)), (REQUEST_CUE, (_units("有哪些"),)),
+        (PROPERTY, (_units("餐馆"),)), (CLOSING, (_units("呢？"),)),
+    ))
+    available = frozenset({(2, field)})
+    forms = {(3, 1): (ConditionForm(3, 1, GE, _units("评分"), (), _units("分以上")),)}
+    postings = {(3, 1): ((420, 2), (480, 3), (500, 4))}
+    facts = {(node, 1): (value, pack_record(FACT, (node, 1, value, node), source))
+             for value, node in postings[3, 1]}
+    displayed = displayed_turn_key(3, 2, 0, 2, (
+        (DISPLAYED_REFERENCE, (_units("这两家餐馆"),)), (REQUEST_CUE, (_units("找"),)),
+        (1, ()), (CLOSING, (_units("。"),)),
+    ))
+    graph = TrainedSelectionGraph(
+        source, forms, (), entities, facts, postings,
+        {(INTRO,): _units("结果 "), (SEPARATOR,): _units("、"), (EMPTY,): _units("暂无"),
+         (DETAIL_FIELD_LABEL, field): _units("周边餐馆："), (DETAIL_FIELD_SEPARATOR,): _units("。")},
+        directory=directory, detail_availability=available,
+        displayed_turns=(read_turn(displayed, forms, postings),),
+        directory_clauses=index_property_clauses((clause,), (), available),
+    )
+    assert replace(graph, directory_clauses=None).match(_units(utterance)) is None
+    assert graph.match(_units(utterance.removeprefix("甲酒店"))) is None
+    assert graph.match(_units(utterance + "电话？")) is None
+    ambiguous = replace(graph, entities={**entities, 5: (3, _units("甲酒店"))})
+    assert ambiguous.match(_units(utterance)) is None
+    path = tmp_path / "directory-clause.sqlite3"
+    projector = TrainedInputStructureProjector(())
+    with TrainedDialogueMemoryGraph(path, input_projector=projector) as memory:
+        request, _ = _selection_turn(graph, memory, utterance, "周边餐馆：丙餐馆、乙餐馆")
+        assert request.subject == 1 and request.rule.detail_fields() == (field,)
+        assert SelectionRule.from_key(request.rule.key()) == request.rule
+        assert len(unpack_record(request.links, PROPERTY_CHAIN)) == 1
+    with TrainedDialogueMemoryGraph(path, input_projector=projector) as memory:
+        _, prior = _selection_turn(graph, memory, "这两家餐馆找评分4.5分以上。", "结果 丙餐馆", resume=True)
+        listing, = prior.lists
+        assert (listing.source, listing.field, listing.members) == (1, field, members)
+
+
 def test_displayed_selection_reopens_only_visible_ordered_members_and_revises_within_them(tmp_path):
     """核对具名列表交付、冷恢复、竞争裁决及原展示范围。"""
     source = (7,) * 32
