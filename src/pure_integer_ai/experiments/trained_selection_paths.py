@@ -8,7 +8,7 @@ from pure_integer_ai.cognition.shared.selection_program import MAX_CONDITIONS, M
 from pure_integer_ai.cognition.shared.unicode_representation import validate_unicode_scalars
 from pure_integer_ai.cognition.understanding.query_open_roles import pack_record, unpack_record
 from pure_integer_ai.experiments.trained_selection_turns import (
-    ANCHOR_NAME, ANCHOR_REFERENCE, DISPLAYED_REFERENCE, DOMAIN_NAME, MAX_LITERAL_WIDTH,
+    ANCHOR_NAME, ANCHOR_REFERENCE, CLOSING, CONNECTOR, DISPLAYED_REFERENCE, DOMAIN_NAME, MAX_LITERAL_WIDTH,
     MAX_PART_WIDTH, MAX_TURN_PARTS, NEARBY_CUE, PREFERENCE, QUANTITY, REQUEST_CUE, SURFACE_ROLES,
 )
 from pure_integer_ai.storage.integer_codec import encode_integer_tuple
@@ -16,10 +16,12 @@ from pure_integer_ai.storage.integer_codec import encode_integer_tuple
 
 PATH_FRAME, PATH_STEP, PATH_CHAIN = range(93453, 93456)
 REQUIRED = 93457
+CONDITION_ROLE, CONDITION_BOUNDARY, TARGET_CONTINUATION = range(93458, 93461)
 COUNTED_ROLES = (REQUEST_CUE, DOMAIN_NAME, QUANTITY, PREFERENCE, REQUIRED,
                  NEARBY_CUE, ANCHOR_NAME, ANCHOR_REFERENCE, DISPLAYED_REFERENCE)
 PATH_ROLES = frozenset((*SURFACE_ROLES, REQUIRED, NEARBY_CUE, ANCHOR_NAME,
-                        ANCHOR_REFERENCE, DISPLAYED_REFERENCE))
+                        ANCHOR_REFERENCE, DISPLAYED_REFERENCE, CONDITION_BOUNDARY, TARGET_CONTINUATION))
+CONTINUATION_ROLES = frozenset((CONNECTOR, CLOSING, PREFERENCE, REQUIRED, TARGET_CONTINUATION))
 
 
 def path_frame_key(group, counts):
@@ -37,6 +39,23 @@ def role_counts(roles):
     return tuple(roles.count(role) for role in COUNTED_ROLES)
 
 
+def valid_condition_continuation(roles, displayed):
+    """后段只补同一请求的条件，不能重开请求或切换目标和来源。"""
+    if CONDITION_BOUNDARY not in roles:
+        return TARGET_CONTINUATION not in roles
+    boundary = roles.index(CONDITION_BOUNDARY)
+    before, after = roles[:boundary], roles[boundary + 1:]
+    goal = DISPLAYED_REFERENCE if displayed else DOMAIN_NAME
+    if REQUEST_CUE not in before or goal not in before or TARGET_CONTINUATION in before:
+        return False
+    first_field = next((index for index, role in enumerate(after) if role not in PATH_ROLES), len(after))
+    closing = after.index(CLOSING) if CLOSING in after else len(after)
+    return (first_field < closing and after.count(TARGET_CONTINUATION) <= 1
+            and TARGET_CONTINUATION not in after[first_field:]
+            and all(role not in PATH_ROLES or role in CONTINUATION_ROLES for role in after)
+            and all(role in (CLOSING, CONNECTOR) for role in after[closing:]))
+
+
 def _identity(key):
     return tuple(sha256(encode_integer_tuple(key)).digest())
 
@@ -50,7 +69,7 @@ class RequestPaths(NamedTuple):
     markers: dict
 
 
-def index_request_paths(frames, steps, forms):
+def index_request_paths(frames, steps, forms, *, extended=False):
     """重建有限索引，同时核对目标、范围、词形与字段身份。"""
     goals, starts, preferences, markers = defaultdict(list), defaultdict(list), set(), defaultdict(set)
     for key in frames:
@@ -69,8 +88,11 @@ def index_request_paths(frames, steps, forms):
     for key in steps:
         group, (left, role, right), word = unpack_record(key, PATH_STEP)
         domain = group[0]
-        if (group not in goals or role < 1 or len(word) > MAX_PART_WIDTH
-                or any(tag and tag not in PATH_ROLES and (domain, tag) not in forms for tag in (left, role, right))
+        neighbors = tuple(tag for tag in (left, right) if tag != CONDITION_ROLE)
+        if (group not in goals or role < 1 or role == CONDITION_ROLE or len(word) > MAX_PART_WIDTH
+                or (not extended and any(tag in (CONDITION_ROLE, CONDITION_BOUNDARY, TARGET_CONTINUATION)
+                                          for tag in (left, role, right)))
+                or any(tag and tag not in PATH_ROLES and (domain, tag) not in forms for tag in (*neighbors, role))
                 or bool(word) != (role in PATH_ROLES and role != ANCHOR_NAME)):
             raise ValueError("局部筛选连接缺少范围、角色或字段")
         if word:
@@ -131,6 +153,8 @@ def match_request_paths(graph, paths, units, remaining):
                 if expected or not conditions:
                     continue
                 roles = tuple(role for role, _, _ in layout)
+                if not valid_condition_continuation(roles, kind == 2):
+                    continue
                 counts = role_counts(roles)
                 frames = tuple(identity for count, identity in goals if count == counts)
                 if not frames:
@@ -148,11 +172,12 @@ def match_request_paths(graph, paths, units, remaining):
                 continue
             if len(layout) >= MAX_TURN_PARTS or (layout and not expected):
                 continue
-            candidates = paths.starts.get((group, left, units[start]), ())
-            if units[start:start + 1] in graph._anchor_widths:
-                candidates = (*candidates, *paths.starts.get((group, left, 0), ()))
+            left_roles = (left, CONDITION_ROLE) if left and left not in PATH_ROLES else (left,)
+            initials = (units[start], 0) if units[start:start + 1] in graph._anchor_widths else (units[start],)
+            candidates = (candidate for previous in left_roles for first in initials
+                          for candidate in paths.starts.get((group, previous, first), ()))
             for role, following, word, identity in candidates:
-                if expected and role != expected:
+                if expected and not (role == expected or (expected == CONDITION_ROLE and role not in PATH_ROLES)):
                     continue
                 if word:
                     end = start + len(word)

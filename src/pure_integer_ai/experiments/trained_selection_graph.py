@@ -28,7 +28,7 @@ from pure_integer_ai.experiments.trained_selection_paths import (
 )
 from pure_integer_ai.experiments.trained_selection_turns import (
     ANCHOR_NAME, CONNECTOR, DISPLAYED_REFERENCE, DISPLAYED_SCOPE, DISPLAYED_TURN, LEADING_CLAUSE, MAX_LITERAL_WIDTH,
-    NEARBY_ROLES, NEARBY_SCOPE, NEARBY_TURN, PREFERENCE, SURFACE_ROLES, TRAILING_CLAUSE, TURN,
+    NEARBY_SCOPE, NEARBY_TURN, PREFERENCE, TRAILING_CLAUSE, TURN,
     index_turn_starts, read_turn, starting_turns,
 )
 from pure_integer_ai.experiments.trained_selection_values import read_typed_forms, read_typed_values
@@ -42,7 +42,8 @@ OPTIONAL_TABLES = ("links", "turns", "directory", "detail_turn",
                    "typed_value", "typed_fact", "typed_form", "typed_alias", "nearby_turn", "displayed_turn",
                    "condition_group", "condition_binding", "compound_detail", "property_clause", "property_link",
                    "displayed_extension", "displayed_condition_group", "displayed_condition_binding",
-                   "directory_clause", "directory_link", "request_frame", "request_step")
+                   "directory_clause", "directory_link", "request_frame", "request_step",
+                   "request_extension_frame", "request_extension_step")
 MAX_INPUT = 256
 MAX_VISITS = 4096
 INTRO, SEPARATOR, EMPTY, DETAIL_INTRO, DETAIL_PARTIAL = range(1, 6)
@@ -213,6 +214,7 @@ class TrainedSelectionGraph:
     displayed_extensions: tuple = ()
     directory_clauses: PropertyClauses | None = None
     request_paths: RequestPaths | None = None
+    request_extensions: RequestPaths | None = None
     _all_turns: tuple = field(init=False, repr=False, compare=False)
     _turn_starts: tuple = field(init=False, repr=False, compare=False)
     _condition_starts: tuple = field(init=False, repr=False, compare=False)
@@ -226,9 +228,10 @@ class TrainedSelectionGraph:
         """从图内的角色和词形派生布局起点、字段位置和必要字段。"""
         all_turns = self.turns + self.nearby_turns + self.displayed_turns
         names, widths = defaultdict(list), defaultdict(set)
-        if self.nearby_turns or self.property_clauses or self.directory_clauses or self.request_paths or any(role == ANCHOR_NAME for items in
+        if (self.nearby_turns or self.property_clauses or self.directory_clauses
+                or self.request_paths or self.request_extensions or any(role == ANCHOR_NAME for items in
                                     chain(self.detail_turns.values(), self.compound_details.values())
-                                    for _, _, parts, _ in items for role, _ in parts):
+                                    for _, _, parts, _ in items for role, _ in parts)):
             for node, (_, name) in sorted(self.entities.items()):
                 names[name].append(node)
                 widths[name[:1]].add(len(name))
@@ -326,12 +329,16 @@ class TrainedSelectionGraph:
         if request is None and remaining and self.directory_clauses is not None:
             request, remaining = self._match_properties(self.directory_clauses, units, remaining, allow_single=True)
         if request is None and remaining and self.request_paths is not None:
-            return self._match_paths(units, remaining)[0]
+            request, remaining = self._match_paths(self.request_paths, units, remaining)
+            if request is not None:
+                return request
+        if request is None and remaining and self.request_extensions is not None:
+            return self._match_paths(self.request_extensions, units, remaining)[0]
         return self._with_preferences(request, units, remaining)
 
-    def _match_paths(self, units, remaining):
+    def _match_paths(self, paths, units, remaining):
         """将已完整组合的局部路径绑定为现役请求和证据。"""
-        read, remaining = match_request_paths(self, self.request_paths, units, remaining)
+        read, remaining = match_request_paths(self, paths, units, remaining)
         if read is None:
             return None, remaining
         (group, conditions, preferred, anchor), spans, proof = read
@@ -449,8 +456,7 @@ def _bound_rule(rule, units, layout):
     """从已完整消费的原文跨度恢复既有规则的字段和间隙。"""
     slots, gaps, cursor = [], [], 0
     for role, start, end in layout:
-        if (rule.kind == FIND and role and role not in SURFACE_ROLES
-                and role not in NEARBY_ROLES and role not in (DISPLAYED_REFERENCE, REQUIRED)):
+        if rule.kind == FIND and role and role not in PATH_ROLES:
             slots.append(role)
         elif rule.kind == DETAIL and rule.slots and role == PROPERTY:
             slots.append(rule.slots[len(slots)])
@@ -612,6 +618,12 @@ def read_selection_graph(path):
     if bool(path_frames) != bool(path_steps):
         raise ValueError("局部请求的框架和连接须共同挂载")
     request_paths = index_request_paths(path_frames, path_steps, forms) if path_frames else None
+    extension_frames = records.get("request_extension_frame", ())
+    extension_steps = records.get("request_extension_step", ())
+    if bool(extension_frames) != bool(extension_steps) or (extension_frames and not path_frames):
+        raise ValueError("局部请求增量须保留原路径与完整增量关系")
+    request_extensions = (index_request_paths(extension_frames, extension_steps, forms, extended=True)
+                          if extension_frames else None)
     if request_paths is not None and (PREFERENCE_INTRO,) not in presentation:
         raise ValueError("局部请求缺少偏好输出词形")
     return TrainedSelectionGraph(identity, dict(forms), rules, entities, facts,
@@ -619,4 +631,4 @@ def read_selection_graph(path):
                                  presentation, composed, turns, directory, detail_turns, typed_witnesses,
                                  frozenset(available), nearby_turns, displayed_turns, condition_turns,
                                  compound_details, property_clauses, tuple(dict.fromkeys((*extensions, *extended_groups))),
-                                 directory_clauses, request_paths)
+                                 directory_clauses, request_paths, request_extensions)

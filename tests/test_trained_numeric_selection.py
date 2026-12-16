@@ -39,7 +39,8 @@ from pure_integer_ai.experiments.trained_selection_property_clauses import (
     PROPERTY_CHAIN, index_property_clauses, property_clause_key, property_link_key, property_signature,
 )
 from pure_integer_ai.experiments.trained_selection_paths import (
-    REQUIRED, index_request_paths, path_frame_key, path_step_key, role_counts,
+    CONDITION_BOUNDARY, CONDITION_ROLE, REQUIRED, TARGET_CONTINUATION,
+    index_request_paths, path_frame_key, path_step_key, role_counts,
 )
 from pure_integer_ai.experiments.trained_selection_turns import (
     ANCHOR_NAME, ANCHOR_REFERENCE, CLOSING, CONNECTOR, DISPLAYED_REFERENCE, DOMAIN_NAME, LEADING_CLAUSE,
@@ -54,7 +55,7 @@ def _units(text):
     return tuple(map(ord, text))
 
 
-def _path_graph(examples):
+def _path_graph(examples, *, extended=False):
     source, group = (6,) * 32, (2, 2, 0)
     forms = {(2, 1): (ConditionForm(2, 1, LE, _units("价格"), (), _units("元以下")),),
              (2, 2): (ConditionForm(2, 2, GE, _units("评分"), (), _units("分以上")),)}
@@ -74,7 +75,7 @@ def _path_graph(examples):
                 for field in (1, 2)},
         {(INTRO,): _units("结果 "), (PREFERENCE_INTRO,): _units("偏好排序 "), (SEPARATOR,): _units("、"),
          (EMPTY,): _units("暂无"), (DETAIL_INTRO,): _units("数值 ")},
-        request_paths=index_request_paths(sorted(frames), sorted(steps), forms))
+        request_paths=index_request_paths(sorted(frames), sorted(steps), forms, extended=extended))
 
 
 def test_request_paths_reuse_local_order_and_share_the_terminal_budget(monkeypatch):
@@ -149,6 +150,54 @@ def test_request_required_marker_ends_preference_and_all_soft_uses_the_domain():
     repeated = (Condition(1, LE, 1000), Condition(2, GE, 400), Condition(1, LE, 1000))
     assert normalize_conditions(repeated, (0,)) == (repeated[:2], ())
     assert normalize_conditions(repeated, (0, 2)) == (repeated[:2], (0,))
+
+
+def test_condition_positions_use_field_diversity_and_keep_the_original_read():
+    """字段位置须由不同字段取证，且继承模型的已读请求键保持一致。"""
+    from fit_crosswoz_request_extensions import fit_extended
+    from fit_crosswoz_request_paths import PathObservation
+
+    group = (2, 2, 0)
+    head = ((REQUEST_CUE, "找"), (DOMAIN_NAME, "酒店"))
+    known = (*head, (1, ""), (CONNECTOR, "，"), (2, ""), (CLOSING, "。"))
+    graph = _path_graph((known,))
+    swapped = (*head, (2, ""), (CONNECTOR, "，"), (1, ""), (CLOSING, "。"))
+    observations = tuple(
+        PathObservation(str(index), 0, group, index, index, (),
+                        tuple((role, 0, 1, _units(word)) for role, word in parts))
+        for index, parts in enumerate((known, swapped, known, swapped, known, swapped), 1)
+    )
+    _, steps = fit_extended(observations[0]._replace(family=str(index), subject=index) for index in range(1, 4))
+    assert steps and not any(CONDITION_ROLE in unpack_record(key, key[0])[1] for key in steps)
+    frames, steps = fit_extended(observations)
+    assert path_step_key(group, (CONDITION_ROLE, CONNECTOR, CONDITION_ROLE), _units("，")) in steps
+    extended = replace(graph, request_extensions=index_request_paths(sorted(frames), sorted(steps), graph.forms,
+                                                                     extended=True))
+    raw = _units("找酒店价格10元以下，评分4分以上。")
+    assert extended.match(raw).key() == graph.match(raw).key()
+    read = extended.match(_units("找酒店评分4分以上，评分4分以上。"))
+    assert read.rule.slots == (2, 2) and read.conditions == (Condition(2, GE, 400),)
+
+
+def test_condition_continuation_links_same_target_and_rejects_a_second_request():
+    """问式边界只续接同一目标的条件，并重新核对真实筛选结果。"""
+    from fit_crosswoz_request_paths import align_path, path_course
+
+    body = ((REQUEST_CUE, "帮我找"), (DOMAIN_NAME, "酒店"), (CLOSING, "吗"), (CONDITION_BOUNDARY, "？"),
+            (TARGET_CONTINUATION, "酒店"), (2, ""), (PREFERENCE, "最好"), (1, ""), (CLOSING, "。"))
+    original = _path_graph(())
+    variant = _path_graph((body, (*body[:4], (REQUEST_CUE, "帮我找"), *body[4:])), extended=True)
+    graph = replace(original, request_extensions=variant.request_paths)
+    raw = "帮我找酒店吗？酒店评分4分以上最好价格10元以下。"
+    conditions = (Condition(2, GE, 400), Condition(1, LE, 1000))
+    alignment = align_path(graph, raw, 2, 0, "", conditions, path_course(2, 0, continuations=True),
+                           continuations=True)
+    assert alignment and tuple(role for role, *_ in alignment[-1]) == tuple(role for role, _ in body)
+    request = graph.match(_units(raw))
+    assert request.conditions == conditions and request.preferred == (1,)
+    assert _calculate(graph, request, None, 100)[1] == (2, 1)
+    assert graph.match(_units(raw.replace("？酒店", "？帮我找酒店"))) is None
+    assert graph.match(_units(raw.replace("？酒店", "？餐馆"))) is None
 
 
 def test_property_clauses_compose_ordered_fields_and_share_only_observed_scope():

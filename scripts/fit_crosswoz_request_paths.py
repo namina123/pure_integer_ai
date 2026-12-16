@@ -22,7 +22,8 @@ from pure_integer_ai.experiments.trained_selection_graph import (
     PRESENTATION, PREFERENCE_INTRO, read_selection_graph, selection_graph_records,
 )
 from pure_integer_ai.experiments.trained_selection_paths import (
-    PATH_FRAME, PATH_ROLES, REQUIRED, path_frame_key, path_step_key, role_counts,
+    CONDITION_BOUNDARY, PATH_FRAME, PATH_ROLES, REQUIRED, TARGET_CONTINUATION,
+    path_frame_key, path_step_key, role_counts, valid_condition_continuation,
 )
 from pure_integer_ai.experiments.trained_selection_turns import (
     ANCHOR_NAME, CLOSING, CONNECTOR, DISPLAYED_REFERENCE, DOMAIN_NAME, MAX_LITERAL_WIDTH,
@@ -54,7 +55,7 @@ class PathObservation(NamedTuple):
     parts: tuple
 
 
-def path_course(domain, source, displayed=False):
+def path_course(domain, source, displayed=False, *, continuations=False):
     """教师只提出词形角色，运行图的成员采用依赖普通原话。"""
     original, references = _set_course(domain) if displayed else member_course(domain, source)
     words = {}
@@ -65,6 +66,8 @@ def path_course(domain, source, displayed=False):
     words.update((units(word), REQUIRED) for word in REQUIRED_WORDS)
     words.update((units(word), QUANTITY) for word in QUANTITY_WORDS)
     words.update((units(word), DOMAIN_NAME) for word in DOMAIN_WORDS[domain])
+    if continuations:
+        words.update((units(word), CLOSING) for word in ("就可以", "就行"))
     course = defaultdict(list)
     for word, role in sorted(words.items(), key=lambda row: (-len(row[0]), row[1], row[0])):
         course[word[0]].append((role, word))
@@ -132,7 +135,7 @@ def condition_occurrences(graph, values, domain, conditions):
             tuple(condition for _, _, condition, _ in occurrences))
 
 
-def align_path(graph, raw, domain, source, name, conditions, course, *, displayed=False):
+def align_path(graph, raw, domain, source, name, conditions, course, *, displayed=False, continuations=False):
     """完整对齐目标、条件、必要性切换和单一来源。"""
     if (len(raw) > 180 or any(word in raw for word in (SCOPE if displayed else SCOPE_MARKERS))
             or "没有" in raw.replace("有没有", "")):
@@ -161,8 +164,21 @@ def align_path(graph, raw, domain, source, name, conditions, course, *, displaye
     if any(left[2] > right[1] for left, right in zip(fixed, fixed[1:])):
         return None
     parts = _parts(values, fixed, words)
+    if continuations:
+        questions = tuple(index for index, (role, _, right, word) in enumerate(parts)
+                          if role == CLOSING and right < len(values) and word[-1] in (ord("？"), ord("?"))
+                          and any(tag not in PATH_ROLES for tag, *_ in parts[index + 1:]))
+        if len(questions) > 1:
+            return None
+        if questions:
+            (boundary,) = questions
+            _, left, right, word = parts[boundary]
+            tail = tuple((TARGET_CONTINUATION if role == DOMAIN_NAME else role, left, right, word)
+                         for role, left, right, word in parts[boundary + 1:])
+            parts = (*parts[:boundary], (CONDITION_BOUNDARY, left, right, word), *tail)
     roles = tuple(role for role, *_ in parts)
-    if (len(parts) > MAX_TURN_PARTS or roles.count(DISPLAYED_REFERENCE if displayed else DOMAIN_NAME) != 1
+    if (not valid_condition_continuation(roles, displayed)
+            or len(parts) > MAX_TURN_PARTS or roles.count(DISPLAYED_REFERENCE if displayed else DOMAIN_NAME) != 1
             or REQUEST_CUE not in roles
             or (displayed and DOMAIN_NAME in roles)
             or sum(len(word) for role, _, _, word in parts if role != ANCHOR_NAME) > MAX_LITERAL_WIDTH
@@ -187,7 +203,7 @@ def align_path(graph, raw, domain, source, name, conditions, course, *, displaye
     return (domain, limit, 2 if displayed else int(bool(source)), *scope), ordered, parts
 
 
-def observe(dialogues, graph, records, catalog):
+def observe(dialogues, graph, records, catalog, *, continuations=False):
     """独立筛选核对后轮对象，集合引用核对实际原答成员。"""
     stats, observations, courses = Counter(), [], {}
     lookup = value_lookup(records)
@@ -195,8 +211,9 @@ def observe(dialogues, graph, records, catalog):
             dialogues, graph, lookup, stats):
         key = domain, source, False
         if key not in courses:
-            courses[key] = path_course(domain, source)
-        alignment = align_path(graph, raw, domain, source, name, conditions, courses[key])
+            courses[key] = path_course(domain, source, continuations=continuations)
+        alignment = align_path(graph, raw, domain, source, name, conditions, courses[key],
+                               continuations=continuations)
         if alignment is not None:
             group, ordered, parts = alignment
             observations.append(PathObservation(family, turn, group, anchor or entity, entity,
@@ -218,10 +235,11 @@ def observe(dialogues, graph, records, catalog):
             domain, source, name, conditions = goal
             key = domain, 0, True
             if key not in courses:
-                courses[key] = path_course(domain, 0, True)
+                courses[key] = path_course(domain, 0, True, continuations=continuations)
             if not any(word in item["content"] for word in courses[key][1]):
                 continue
-            alignment = align_path(graph, item["content"], domain, source, name, conditions, courses[key], displayed=True)
+            alignment = align_path(graph, item["content"], domain, source, name, conditions, courses[key],
+                                   displayed=True, continuations=continuations)
             if alignment is None:
                 continue
             group, ordered, parts = alignment
