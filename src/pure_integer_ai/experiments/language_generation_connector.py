@@ -1142,6 +1142,14 @@ class LanguageGenerationConnectorTemplate:
         result.extend(_packed(self.linearization_reason.stable_key()))
         return tuple(result)
 
+    @staticmethod
+    def connector_from_key(key: tuple[int, ...]) -> ObjectIdentity:
+        """读取稳定键的根身份。完整合同仍由调用方与图中模板比较。"""
+        if (type(key) is not tuple or not key or type(key[0]) is not int
+                or not 0 < key[0] < len(key)):
+            raise ValueError("connector template key 不完整")
+        return ObjectIdentity.from_stable_key(key[1:1 + key[0]])
+
 
 class LanguageGenerationConnectorRegistry:
     """按精确 typed 命题匹配唯一课程模板，并解析全部槽值。"""

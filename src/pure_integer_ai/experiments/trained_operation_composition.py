@@ -28,13 +28,10 @@ class TrainedOperationCompositionRuntime:
         self.variants, self.witnesses, self.metadata = read_native_operation_composition_graph(graph_database)
         self.operation_witnesses = read_operation_program_graph(operation_program_database)
         self._generator, self._core = relation_generator, core
-        templates = relation_generator.templates()
         self._templates = {}
         for witness in self.witnesses:
-            matches = tuple(template for template in templates if template.stable_key() == witness.template_key)
-            if len(matches) != 1:
-                raise ValueError("native composition graph has no exact cold G/S-07 connector")
-            self._templates[witness.variant_id] = matches[0]
+            self._templates[witness.variant_id] = relation_generator.template_for_key(
+                witness.template_key)
 
     def __getattr__(self, name):
         """共同 caller 的原子生成接口由同一底层 owner 承担。"""

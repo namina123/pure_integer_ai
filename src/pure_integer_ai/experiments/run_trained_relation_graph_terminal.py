@@ -407,6 +407,7 @@ def run_trained_relation_graph_terminal(
                 training_database,
                 shared_relation_runtime=parallel_bridge.core_runtime,
                 relation_pairs=relation_pairs,
+                defer_relation_templates=True,
             )
             surface_generator = generation_runtime
             if (sequence_graph_database is not None

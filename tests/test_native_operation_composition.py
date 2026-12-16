@@ -42,6 +42,7 @@ from pure_integer_ai.experiments.ph2_dataset_contract import canonical_json_byte
 from pure_integer_ai.experiments.run_conversation_training import dialogue_semantic_protocols
 from pure_integer_ai.experiments.train_context import make_train_context
 from pure_integer_ai.experiments.trained_generation_connector_runtime import TrainedGenerationConnectorRuntime
+from pure_integer_ai.experiments.language_generation_connector_graph import LanguageConnectorGraphError
 from pure_integer_ai.experiments.trained_graph_query_bridge import TrainedGraphQueryBridge
 from pure_integer_ai.experiments.trained_multi_claim_composer import (
     GRAPH_KIND, PART_CLAIM_PREDICATE,
@@ -467,6 +468,77 @@ def test_native_graph_restores_exact_source_template_and_claim_local_role_reader
     assert len({role for _, role, _, _ in compiled.witness.readers}) == 2
     assert len({scoped for _, _, scoped, _ in compiled.witness.readers}) == 4
     assert before == {path.name: file_sha256(path) for path in (root / "core.sqlite3", root / "composition.sqlite3")}
+
+
+def test_deferred_connectors_restore_exact_roles_native_templates_and_enumeration(prepared):
+    root, _, compiled, _ = prepared
+    database = root / "core.sqlite3"
+    with TrainedRelationGraphRuntime(database) as core:
+        with TrainedGenerationConnectorRuntime(database, shared_relation_runtime=core) as eager:
+            expected = tuple(item.stable_key() for item in eager.templates())
+            responses = tuple(item.stable_key() for item in eager.response_connectors())
+            fact = core.active_surface_facts()[0]
+            generated = eager.generate_relation(core.generation_input(fact.proposition), fact)
+
+        with TrainedGenerationConnectorRuntime(
+                database, shared_relation_runtime=core, defer_relation_templates=True) as deferred:
+            assert deferred.template_count == len(expected)
+            assert not deferred._restored_templates
+            assert tuple(item.stable_key() for item in deferred.response_connectors()) == responses
+            actual = deferred.generate_relation(core.generation_input(fact.proposition), fact)
+            assert actual == generated
+            assert len(deferred._restored_templates) == 1
+            template = deferred.template_for_key(compiled.witness.template_key)
+            assert template == compiled.template
+            assert len(deferred._restored_templates) == 2
+            assert tuple(item.stable_key() for item in deferred.templates()) == expected
+            assert len(deferred._restored_templates) == len(expected)
+            with pytest.raises(ValueError, match="exact cold"):
+                deferred.template_for_key(compiled.witness.template_key[:-1])
+            with pytest.raises(ValueError, match="不完整"):
+                deferred.template_for_key((0,))
+        assert core.active_surface_facts()
+
+
+def test_native_composition_restores_only_its_exact_deferred_contract(prepared):
+    root, _, compiled, _ = prepared
+    with TrainedRelationGraphRuntime(root / "core.sqlite3") as core:
+        with TrainedGenerationConnectorRuntime(
+                root / "core.sqlite3", shared_relation_runtime=core,
+                defer_relation_templates=True) as generator:
+            runtime = TrainedOperationCompositionRuntime(
+                root / "composition.sqlite3", generator, core, root / "program.sqlite3")
+            assert runtime._templates == {compiled.variant.variant_id: compiled.template}
+            assert len(generator._restored_templates) == 1
+
+
+def test_deferred_connector_rejects_missing_binding_on_first_use(prepared, monkeypatch):
+    root, _, compiled, _ = prepared
+    database = root / "core.sqlite3"
+    with TrainedRelationGraphRuntime(database) as core:
+        with TrainedGenerationConnectorRuntime(
+                database, shared_relation_runtime=core, defer_relation_templates=True) as generator:
+            owner, = (branch for branch in generator._branches
+                      if compiled.template.connector in branch.connectors)
+            ontology = owner.definition_graph.ontology
+            original = ontology.statements
+            connector = ontology.resolve(compiled.template.connector)
+            predicate = owner.definition_graph.predicates.connector_binding
+
+            def missing_binding(**query):
+                """模拟连接图缺边，使首次消费经过既有完整校验。"""
+                if query.get("subject") == connector and query.get("predicate") == predicate:
+                    return ()
+                return original(**query)
+
+            monkeypatch.setattr(ontology, "statements", missing_binding)
+            with pytest.raises(LanguageConnectorGraphError, match="binding 不得为空"):
+                generator.template_for_key(compiled.witness.template_key)
+            assert not generator._restored_templates
+            with pytest.raises(LanguageConnectorGraphError, match="binding 不得为空"):
+                generator.templates()
+            with pytest.raises(LanguageConnectorGraphError, match="binding 不得为空"):
+                TrainedGenerationConnectorRuntime(database, shared_relation_runtime=core)
 
 
 def test_native_g_layers_generate_shared_subject_twice_and_keep_all_four_plan_slots(prepared):

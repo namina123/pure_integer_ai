@@ -226,8 +226,8 @@ class _RecoveredBranch:
     branch: ObjectIdentity
     lifecycle: StructureOrderLifecycleGraph
     definition_graph: LanguageGenerationConnectorGraph
-    templates: tuple[LanguageGenerationConnectorTemplate, ...]
-    frame_templates: tuple[tuple[tuple[int, ...], LanguageGenerationConnectorTemplate], ...] = ()
+    connectors: tuple[ObjectIdentity, ...]
+    frame_connectors: tuple[tuple[tuple[int, ...], ObjectIdentity], ...]
     response_connectors: tuple = ()
 
 
@@ -598,12 +598,13 @@ class TrainedGenerationConnectorRuntime:
             *,
             shared_relation_runtime: TrainedRelationGraphRuntime | None = None,
             relation_pairs: tuple[tuple[tuple[int, ...], tuple[int, ...]], ...] = (),
+            defer_relation_templates: bool = False,
             ) -> None:
-        """恢复有限 branch/connector 元数据，可借用同库 Core 只读 owner。
+        """恢复 branch/connector 元数据，可借用同库 Core 只读 owner。
 
         借用模式只共享物理连接、TrainContext 和图对象缓存；connector 仍从
         同一冻结 SQLite 独立恢复自己的 branch/生命周期状态。借用者关闭时
-        不得关闭 Core owner，避免同一模型在严格终端中被完整恢复两次。
+        不得关闭 Core owner。终端可将连接器槽位和 S-07 结构延至首次使用。
         """
         path = Path(database).resolve()
         if not path.is_file():
@@ -634,8 +635,13 @@ class TrainedGenerationConnectorRuntime:
                            or type(item[1]) is not tuple
                            for item in relation_pairs)):
                 raise TypeError("relation_pairs 必须是 (structure_key, predicate_key) tuple")
+            if type(defer_relation_templates) is not bool:
+                raise TypeError("defer_relation_templates 必须是 bool")
+            self._restored_templates: dict[
+                ObjectIdentity, LanguageGenerationConnectorTemplate] = {}
             self._branches = self._restore_branches(
-                relation_pairs=relation_pairs)
+                relation_pairs=relation_pairs,
+                defer_relation_templates=defer_relation_templates)
             # Alias/R-01 closure is large (it contains the complete historical
             # candidate ledger).  Keep protocol discovery cheap at startup and
             # materialize the read-only closure only when a connector actually
@@ -665,16 +671,42 @@ class TrainedGenerationConnectorRuntime:
 
     @property
     def template_count(self) -> int:
-        """返回已从发布图恢复的 connector 模板数。"""
-        return sum(len(item.templates) for item in self._branches)
+        """返回已发现的关系生成 connector 数。"""
+        return sum(len(item.connectors) for item in self._branches)
 
     def templates(self) -> tuple[LanguageGenerationConnectorTemplate, ...]:
-        """返回有限 connector 元数据，不加载来源正文或全图。"""
+        """恢复本 owner 管辖的完整关系生成模板，供枚举和审计。"""
         return tuple(
-            template
+            self._template_for_connector(branch, connector)
             for branch in self._branches
-            for template in branch.templates
+            for connector in branch.connectors
         )
+
+    def _template_for_connector(
+            self, owner: _RecoveredBranch, connector: ObjectIdentity,
+            ) -> LanguageGenerationConnectorTemplate:
+        """首次使用时完整校验连接图，并在本只读 owner 内复用。"""
+        template = self._restored_templates.get(connector)
+        if template is None:
+            template = owner.definition_graph.read(connector).definition
+            if template.language_branch != owner.branch:
+                raise TrainedGenerationConnectorError("connector 分支身份漂移")
+            self._restored_templates[connector] = template
+        return template
+
+    def template_for_key(
+            self, key: tuple[int, ...],
+            ) -> LanguageGenerationConnectorTemplate:
+        """按完整训练合同恢复唯一连接，供原生组合的冷读核验。"""
+        connector = LanguageGenerationConnectorTemplate.connector_from_key(key)
+        owners = tuple(owner for owner in self._branches
+                       if connector in owner.connectors)
+        if len(owners) != 1:
+            raise ValueError("native composition graph has no exact cold G/S-07 connector")
+        template = self._template_for_connector(owners[0], connector)
+        if template.stable_key() != key:
+            raise ValueError("native composition graph has no exact cold G/S-07 connector")
+        return template
 
     def connector_for(
             self,
@@ -694,10 +726,29 @@ class TrainedGenerationConnectorRuntime:
         for owner in self._branches:
             if branch is not None and owner.branch != branch:
                 continue
-            for template in owner.templates:
+            if connector_identity is None:
+                # Point queries on root edges avoid recovering unrelated S-07
+                # structures even when the caller supplies no exact connector.
+                ontology = owner.definition_graph.ontology
+                predicate_ref = ontology.resolve(proposition.predicate)
+                structure_ref = ontology.resolve(proposition.structure)
+                if predicate_ref is None or structure_ref is None:
+                    continue
+                predicates = owner.definition_graph.predicates
+                predicate_roots = {row.subject for row in ontology.statements(
+                    predicate=predicates.connector_predicate, object_ref=predicate_ref)}
+                candidate_roots = {ontology.identity_of(row.subject)
+                                   for row in ontology.statements(
+                                       predicate=predicates.connector_proposition_structure,
+                                       object_ref=structure_ref)
+                                   if row.subject in predicate_roots}
+                connectors = (root for root in owner.connectors if root in candidate_roots)
+            else:
+                connectors = (root for root in owner.connectors if root == connector_identity)
+            for connector in connectors:
+                template = self._template_for_connector(owner, connector)
                 if (template.proposition_structure == proposition.structure
-                        and template.predicate == proposition.predicate
-                        and (connector_identity is None or template.connector == connector_identity)):
+                        and template.predicate == proposition.predicate):
                     matches.append((owner, template))
         if len(matches) != 1:
             raise TrainedGenerationConnectorError(
@@ -732,8 +783,14 @@ class TrainedGenerationConnectorRuntime:
                      for item in owner.response_connectors)
 
     def _role_template(self, fact: ActiveRelationSurface) -> LanguageGenerationConnectorTemplate:
-        matches = tuple(template for owner in self._branches for frame_key, template in owner.frame_templates
-                        if frame_key == fact.proposition.stable_key() and template.predicate == fact.predicate)
+        proposition_key = fact.proposition.stable_key()
+        candidates = (
+            self._template_for_connector(owner, connector)
+            for owner in self._branches
+            for frame_key, connector in owner.frame_connectors
+            if frame_key == proposition_key
+        )
+        matches = tuple(template for template in candidates if template.predicate == fact.predicate)
         if len(matches) != 1:
             raise TrainedGenerationConnectorError(
                 f"当前图命题没有唯一角色级 connector: count={len(matches)}")
@@ -1120,13 +1177,14 @@ class TrainedGenerationConnectorRuntime:
             self,
             *,
             relation_pairs: tuple[tuple[tuple[int, ...], tuple[int, ...]], ...] = (),
+            defer_relation_templates: bool = False,
             ) -> tuple[_RecoveredBranch, ...]:
         """按对象类型稀疏发现分支，再沿 connector_language 入边恢复根。
 
-        Strict terminal 只需要当前 active Core relation 对应的 frame
-        connector。传入 relation_pairs 时先用 predicate/structure 两个图边
-        做整数索引筛选，再完整恢复命中的 connector；response connector
-        仍逐槽恢复。完整发布审计不传该参数，保留全量闭合校验。
+        传入 relation_pairs 时先沿现役 Core 的 predicate 做整数索引筛选。
+        structure_key 可以是输入拓扑摘要，不能用作生成命题结构身份。
+        终端延迟恢复关系模板的槽位和 S-07 图，实际使用时完整校验。
+        response connector 始终逐槽恢复，默认模式完整校验全部模板。
         """
         from pure_integer_ai.experiments.response_generation_graph import recover_response_connectors
         rows = self.backend.select(
@@ -1216,22 +1274,22 @@ class TrainedGenerationConnectorRuntime:
                         node[1], node[2]))
                     for node in root_nodes
                     if predicates.get(node) in wanted_predicates)
-                definitions = tuple(graph.read(root)
-                                    for root in selected_roots)
+                roots = selected_roots
             else:
                 links = ontology.statements(
                     predicate=graph.predicates.connector_language,
                     object_ref=ref,
                 )
-                link_roots = tuple(ontology.identity_of(item.subject) for item in links)
-                definitions = tuple(graph.read(root) for root in link_roots)
+                roots = tuple(ontology.identity_of(item.subject) for item in links)
+            definitions = (() if defer_relation_templates else
+                           tuple(graph.read(root) for root in roots))
             # A filtered runtime is scoped to the active Core relation pairs.
             # Branches without a matching relation definition cannot contribute
             # a relation generation route.  In particular, do not restore their
             # response connector closure: that closure is global and can be
             # orders of magnitude larger than the active slice.  The unfiltered
             # publication/audit path still restores responses for every branch.
-            if relation_pairs and not definitions:
+            if relation_pairs and not roots:
                 continue
             # Dialogue response actions are a small, independently indexed
             # graph family.  They must remain mounted even when relation_pairs
@@ -1245,20 +1303,40 @@ class TrainedGenerationConnectorRuntime:
                 (item.definition for item in definitions if item.definition.connector not in response_roots),
                 key=lambda item: item.connector.stable_key(),
             ))
-            frame_templates = []
-            for item in definitions:
-                key = item.qualifiers
-                if not key or key[0] != RELATION_CONNECTOR_PROFILE:
-                    continue
-                if len(key) < 2 or key[1] not in (1, 2):
-                    raise TrainedGenerationConnectorError("角色级 connector 来源记录版本未注册")
-                if len(key) < 4 or key[2] <= 0 or key[2] + 3 >= len(key):
-                    raise TrainedGenerationConnectorError("角色级 connector 来源记录被截断")
-                frame_templates.append((key[3:3 + key[2]], item.definition))
-            if templates or responses:
+            self._restored_templates.update(
+                (item.connector, item) for item in templates)
+            frame_connectors = []
+            connectors = []
+            records = [(item.definition.connector, item.qualifiers)
+                       for item in definitions
+                       if item.definition.connector not in response_roots]
+            if defer_relation_templates:
+                for root in roots:
+                    if root in response_roots:
+                        continue
+                    language = ontology.statements(
+                        subject=ontology.resolve(root),
+                        predicate=graph.predicates.connector_language)
+                    if len(language) != 1 or language[0].object != ref:
+                        raise TrainedGenerationConnectorError("connector language branch 不唯一")
+                    records.append((root, language[0].assertion.qualifiers))
+            for definition, key in records:
+                frame_key = ()
+                if key and key[0] == RELATION_CONNECTOR_PROFILE:
+                    if len(key) < 2 or key[1] not in (1, 2):
+                        raise TrainedGenerationConnectorError("角色级 connector 来源记录版本未注册")
+                    if len(key) < 4 or key[2] <= 0 or key[2] + 3 >= len(key):
+                        raise TrainedGenerationConnectorError("角色级 connector 来源记录被截断")
+                    frame_key = key[3:3 + key[2]]
+                connectors.append(definition)
+                if frame_key:
+                    frame_connectors.append((frame_key, definition))
+            if connectors or responses:
                 result.append(_RecoveredBranch(
-                    branch, lifecycle, graph, templates, tuple(sorted(
-                        frame_templates, key=lambda item: (item[0], item[1].connector.stable_key()))), responses))
+                    branch, lifecycle, graph,
+                    tuple(sorted(connectors, key=ObjectIdentity.stable_key)),
+                    tuple(sorted(frame_connectors, key=lambda item: (item[0], item[1].stable_key()))),
+                    responses))
         if not result:
             raise TrainedGenerationConnectorError(
                 "发布图没有 connector_language 根")
