@@ -15,7 +15,8 @@ from pure_integer_ai.cognition.shared.response_plan import (
     ResponsePlan, ResponseRealization, ResponseSlot, response_act_identity,
 )
 from pure_integer_ai.cognition.shared.selection_program import (
-    CATEGORY, DETAIL, FIND, ORDER, REVISE, Condition, Selection, fixed_units, intersect_conditions, order_entities,
+    CATEGORY, DETAIL, FIND, ORDER, PREFERENCE_POSITIONS, REVISE, Condition, Selection,
+    fixed_units, intersect_conditions, order_entities,
 )
 from pure_integer_ai.cognition.understanding.memory_intake import HypothesisIntakeDraft
 from pure_integer_ai.cognition.understanding.query_input_structure import STRUCTURE_CLOSED
@@ -32,7 +33,7 @@ from pure_integer_ai.experiments.trained_response_delivery import (
 from pure_integer_ai.experiments.trained_selection_details import DISPLAYED_LIST, NEARBY_FIELDS, TARGET_DOMAINS
 from pure_integer_ai.experiments.trained_selection_graph import (
     DETAIL_FIELD_LABEL, DETAIL_FIELD_SEPARATOR, DETAIL_INTRO, DETAIL_PARTIAL, DETAIL_UNKNOWN, EMPTY, FACT, INTRO,
-    SEPARATOR,
+    PREFERENCE_INTRO, SEPARATOR,
 )
 from pure_integer_ai.experiments.trained_selection_turns import DISPLAYED_SCOPE
 
@@ -156,7 +157,10 @@ def _active_selection(graph, active, entities):
         if len(scope) != 1 or not scope[0]:
             return None
         anchor, = scope
-    selection = Selection(domain, limit, tuple(Condition(*row) for row in conditions), anchor, pool, pool_source)
+    preferred = ()
+    if conditions and conditions[-1][:1] == (PREFERENCE_POSITIONS,):
+        preferred, = unpack_record(conditions.pop(), PREFERENCE_POSITIONS)
+    selection = Selection(domain, limit, tuple(Condition(*row) for row in conditions), anchor, pool, pool_source, preferred)
     members = (*entities, *pool)
     if (len(set(entities)) != len(entities) or len(entities) > limit
             or any(graph.entities.get(node, (0,))[0] != domain for node in members)):
@@ -256,7 +260,8 @@ def _displayed_selection(request, prior):
     chosen, = choices
     if not chosen.members or (count and count != len(chosen.members)):
         return None
-    return Selection(rule.domain, rule.limit, request.conditions, pool=chosen.members, pool_source=chosen.source)
+    return Selection(rule.domain, rule.limit, request.conditions, pool=chosen.members, pool_source=chosen.source,
+                     preferred=getattr(request, "preferred", ()))
 
 
 def _nearby_selection(graph, request, prior):
@@ -269,7 +274,7 @@ def _nearby_selection(graph, request, prior):
     if domain and graph.entities[anchor][0] != domain:
         return None
     rule = request.rule
-    return Selection(rule.domain, rule.limit, request.conditions, anchor)
+    return Selection(rule.domain, rule.limit, request.conditions, anchor, preferred=getattr(request, "preferred", ()))
 
 
 def _matches_condition(graph, entity, condition):
@@ -288,11 +293,22 @@ def _nearby_matches(graph, selection, budget):
     reads = 1 + len(edge.targets) * (1 + len(selection.conditions))
     if reads > budget:
         return None
-    entities = tuple(node for node in edge.targets if node and all(
-        _matches_condition(graph, node, condition) for condition in selection.conditions))
+    entities = _select_members(graph, selection, tuple(node for node in edge.targets if node))
     if not entities and 0 in edge.targets:
         return None
-    return entities[:selection.limit], reads, edge.key
+    return entities, reads, edge.key
+
+
+def _select_members(graph, selection, members):
+    """必需条件确定资格，偏好按满足项数稳定排序后应用数量。"""
+    scored = []
+    for node in members:
+        matches = tuple(_matches_condition(graph, node, item) for item in selection.conditions)
+        if all(value for index, value in enumerate(matches) if index not in selection.preferred):
+            scored.append((node, sum(matches[index] for index in selection.preferred)))
+    if selection.preferred:
+        scored.sort(key=lambda item: -item[1])
+    return tuple(node for node, _ in scored[:selection.limit])
 
 
 def _calculate(graph, request, prior, budget):
@@ -307,7 +323,7 @@ def _calculate(graph, request, prior, budget):
         elif request.nearby:
             selection = _nearby_selection(graph, request, prior)
         else:
-            selection = Selection(rule.domain, rule.limit, request.conditions)
+            selection = Selection(rule.domain, rule.limit, request.conditions, preferred=getattr(request, "preferred", ()))
         if selection is None:
             return None
     elif prior is None or prior.selection is None:
@@ -330,10 +346,11 @@ def _calculate(graph, request, prior, budget):
         reads = len(selection.pool) * (1 + len(selection.conditions))
         if reads > budget:
             return None
-        entities = tuple(node for node in selection.pool if all(
-            _matches_condition(graph, node, item) for item in selection.conditions))[:selection.limit]
+        entities = _select_members(graph, selection, selection.pool)
     elif rule.kind in (FIND, REVISE):
-        result = intersect_conditions(selection, graph.postings, budget)
+        universe = tuple(node for node, (domain, _) in graph.entities.items()
+                         if domain == selection.domain) if selection.preferred else ()
+        result = intersect_conditions(selection, graph.postings, budget, universe=universe)
         if result is None:
             return None
         entities, reads = result
@@ -361,7 +378,8 @@ def _calculate(graph, request, prior, budget):
         return None
     witnesses = relation + tuple(
         graph.typed_witnesses[entity, field, value] if value else graph.facts[entity, field][1]
-        for entity in entities for field, value in coordinates)
+        for entity in entities for field, value in coordinates
+        if ((entity, field, value) in graph.typed_witnesses if value else (entity, field) in graph.facts))
     return selection, entities, witnesses, reads
 
 
@@ -439,7 +457,8 @@ def _response(graph, request, prior, observation, dependencies, budget):
         if selection.pool:
             scope = pack_record(DISPLAYED_SCOPE, (selection.pool_source,), selection.pool)
         active = pack_record(ACTIVE, (selection.domain, selection.limit, *scope),
-                             *(item.key() for item in selection.conditions))
+                             *(item.key() for item in selection.conditions),
+                             *((pack_record(PREFERENCE_POSITIONS, selection.preferred),) if selection.preferred else ()))
     link = () if prior is None else prior.delivery
     proof = pack_record(PROOF, graph.identity, observation.stable_key(), request.key(),
                         active, link, entities, pack_record(FACT, *witnesses), (reads,), *listed)
@@ -448,7 +467,8 @@ def _response(graph, request, prior, observation, dependencies, budget):
     if rule.kind == DETAIL and rule.slots:
         slots, surface = _detail_group_surface(graph, entities[0], rule.detail_fields(), witnesses, label_hash)
     else:
-        slots, surface = _single_surface(graph, rule, entities, role, label_hash)
+        slots, surface = _single_surface(graph, rule, entities, role, label_hash,
+                                        selection.preferred if selection and rule.kind in (FIND, REVISE) else ())
     act = response_act_identity((OUTPUT, rule.kind, int(bool(entities))))
     memory_refs = tuple(MemoryObjectRef.from_stable_key(key) for key in sorted(dependencies))
     plan = ResponsePlan(act, (), slots, (ResponseRealization(surface, role, label_hash, len(slots)),),
@@ -457,12 +477,12 @@ def _response(graph, request, prior, observation, dependencies, budget):
                                      result_proof=proof), witnesses, reads
 
 
-def _single_surface(graph, rule, entities, role, label_hash):
+def _single_surface(graph, rule, entities, role, label_hash, preferred=()):
     """保留既有筛选列表和单属性的槽位、来源及输出表层。"""
     def text(parts):
         return "".join(map(chr, parts))
 
-    intro = graph.presentation[(DETAIL_INTRO if rule.kind == DETAIL else INTRO,)]
+    intro = graph.presentation[(PREFERENCE_INTRO if preferred else DETAIL_INTRO if rule.kind == DETAIL else INTRO,)]
     separator = graph.presentation[SEPARATOR,]
     items = tuple(((entity,), graph.entities[entity][1]) for entity in entities)
     tail = ()

@@ -10,7 +10,7 @@ from pure_integer_ai.cognition.shared.query_state import ROOT_EMPTY, SPACE_MEMOR
 
 from pure_integer_ai.cognition.shared.selection_program import (
     ASCENDING, BETWEEN, DETAIL, EQ, FIND, GE, LE, MEMBER_OF, ORDER, REVISE, Condition, Selection,
-    fixed_spans, fixed_units, intersect_conditions, order_entities,
+    fixed_spans, fixed_units, intersect_conditions, normalize_conditions, order_entities,
 )
 from pure_integer_ai.cognition.understanding.query_open_roles import pack_record, unpack_record
 from pure_integer_ai.cognition.understanding.query_input_structure import TrainedInputStructureProjector
@@ -38,9 +38,12 @@ from pure_integer_ai.experiments.trained_selection_runtime import (
 from pure_integer_ai.experiments.trained_selection_property_clauses import (
     PROPERTY_CHAIN, index_property_clauses, property_clause_key, property_link_key, property_signature,
 )
+from pure_integer_ai.experiments.trained_selection_paths import (
+    REQUIRED, index_request_paths, path_frame_key, path_step_key, role_counts,
+)
 from pure_integer_ai.experiments.trained_selection_turns import (
     ANCHOR_NAME, ANCHOR_REFERENCE, CLOSING, CONNECTOR, DISPLAYED_REFERENCE, DOMAIN_NAME, LEADING_CLAUSE,
-    NEARBY_CUE, OPENING, REQUEST_CUE, TRAILING_CLAUSE, displayed_turn_key, nearby_turn_key, read_turn, turn_key,
+    NEARBY_CUE, OPENING, PREFERENCE, REQUEST_CUE, TRAILING_CLAUSE, displayed_turn_key, nearby_turn_key, read_turn, turn_key,
 )
 from pure_integer_ai.experiments.trained_selection_values import (
     FACILITIES, TYPED_ALIAS, TYPED_FACT, TYPED_FORM, TYPED_VALUE, read_typed_forms, read_typed_values,
@@ -49,6 +52,103 @@ from pure_integer_ai.experiments.trained_selection_values import (
 
 def _units(text):
     return tuple(map(ord, text))
+
+
+def _path_graph(examples):
+    source, group = (6,) * 32, (2, 2, 0)
+    forms = {(2, 1): (ConditionForm(2, 1, LE, _units("价格"), (), _units("元以下")),),
+             (2, 2): (ConditionForm(2, 2, GE, _units("评分"), (), _units("分以上")),)}
+    frames, steps = set(), set()
+    for parts in examples:
+        roles = tuple(role for role, _ in parts)
+        frames.add(path_frame_key(group, role_counts(roles)))
+        sequence = (0, *roles, 0)
+        steps.update(path_step_key(group, sequence[index:index + 3], _units(word))
+                     for index, (_, word) in enumerate(parts))
+    values = {(1, 1): 1500, (1, 2): 450, (2, 1): 900, (2, 2): 450, (3, 1): 800, (3, 2): 350}
+    facts = {key: (value, pack_record(FACT, (*key, value, key[0]), source)) for key, value in values.items()}
+    from pure_integer_ai.experiments.trained_selection_graph import PREFERENCE_INTRO
+    return TrainedSelectionGraph(
+        source, forms, (), {node: (2, _units(name)) for node, name in ((1, "甲"), (2, "乙"), (3, "丙"))},
+        facts, {(2, field): tuple(sorted((value, node) for (node, coordinate), value in values.items() if coordinate == field))
+                for field in (1, 2)},
+        {(INTRO,): _units("结果 "), (PREFERENCE_INTRO,): _units("偏好排序 "), (SEPARATOR,): _units("、"),
+         (EMPTY,): _units("暂无"), (DETAIL_INTRO,): _units("数值 ")},
+        request_paths=index_request_paths(sorted(frames), sorted(steps), forms))
+
+
+def test_request_paths_reuse_local_order_and_share_the_terminal_budget(monkeypatch):
+    first = ((REQUEST_CUE, "找"), (DOMAIN_NAME, "酒店"), (2, ""), (CONNECTOR, "，"), (1, ""), (CLOSING, "。"))
+    second = ((OPENING, "你好"), (REQUEST_CUE, "找"), (DOMAIN_NAME, "酒店"),
+              (1, ""), (CONNECTOR, "，"), (2, ""), (CLOSING, "。"))
+    repeated_parts = (*first[:-1], (CONNECTOR, "，"), (2, ""), (CLOSING, "。"))
+    graph = _path_graph((first, second, repeated_parts))
+    raw = "找酒店价格10元以下，评分4分以上。"
+    request = graph.match(_units(raw))
+    assert request.rule.slots == (1, 2) and request.preferred == ()
+    assert _calculate(graph, request, None, 100)[1] == (2,)
+    assert graph.match(_units("你好" + raw)).conditions == request.conditions
+    for invalid in (raw + "电话？", raw.replace("酒店", "餐馆"), raw.replace("，", "或者")):
+        assert graph.match(_units(invalid)) is None
+    repeated = "找酒店评分4分以上，价格10元以下，评分4分以上。"
+    repeated_read = graph.match(_units(repeated))
+    assert repeated_read.conditions == (Condition(2, GE, 400), Condition(1, LE, 1000))
+    assert repeated_read.rule.slots == (2, 1, 2)
+    from fit_crosswoz_request_paths import condition_occurrences
+    spans, occurrences = condition_occurrences(graph, _units(repeated), 2, repeated_read.conditions)
+    assert len(spans) == 3 and occurrences == (*repeated_read.conditions, repeated_read.conditions[0])
+    conflict = replace(graph, forms={**graph.forms, (2, 2): (
+        *graph.forms[2, 2], replace(graph.forms[2, 2][0], operation=LE))})
+    assert conflict.match(_units(raw)) is None
+    monkeypatch.setattr(trained_selection_graph, "MAX_VISITS", 1)
+    assert graph.match(_units(raw)) is None
+    legacy = replace(graph, rules=(SelectionRule(FIND, 2, 2, 0, 0, (1, 2),
+                    (_units("找酒店"), _units("，"), _units("。"))),))
+    assert legacy.match(_units(raw)) is None
+
+
+def test_request_preferences_rank_after_required_conditions_and_survive_cold_restore(tmp_path):
+    parts = ((REQUEST_CUE, "找"), (DOMAIN_NAME, "酒店"), (2, ""), (CONNECTOR, "，"),
+             (PREFERENCE, "最好"), (1, ""), (CLOSING, "。"))
+    graph = _path_graph((parts,))
+    raw = "找酒店评分4分以上，最好价格10元以下。"
+    request = graph.match(_units(raw))
+    assert request.preferred == (1,)
+    legacy = replace(graph, rules=(request.rule,))
+    assert legacy.match(_units(raw)).preferred == (1,)
+    result = _calculate(graph, request, None, 100)
+    assert result[1] == (2, 1) and result[0].preferred == (1,)
+    assert _calculate(graph, replace(request, preferred=()), None, 100)[1] == (2,)
+    assert _calculate(graph, request, None, 1) is None
+    pool = SimpleNamespace(lists=(SimpleNamespace(domain=2, field=0, source=0, members=(1,)),))
+    assert _calculate(graph, replace(request, displayed=(0, 0)), pool, 100)[1] == (1,)
+    rank = SelectionRule(ORDER, 0, 0, 1, ASCENDING, (), (_units("升序。"),))
+    graph = replace(graph, rules=(rank,))
+    path = tmp_path / "preferred-session.sqlite3"
+    projector = TrainedInputStructureProjector(())
+    with TrainedDialogueMemoryGraph(path, input_projector=projector) as memory:
+        _selection_turn(graph, memory, raw, "偏好排序 乙、甲")
+    with TrainedDialogueMemoryGraph(path, input_projector=projector) as memory:
+        _, prior = _selection_turn(graph, memory, "升序。", "结果 乙、甲", resume=True)
+        assert prior.selection.preferred == (1,) and prior.entities == (2, 1)
+
+
+def test_request_required_marker_ends_preference_and_all_soft_uses_the_domain():
+    soft = ((REQUEST_CUE, "找"), (DOMAIN_NAME, "酒店"), (PREFERENCE, "最好"), (1, ""), (CLOSING, "。"))
+    required = (*soft[:-1], (CONNECTOR, "，"), (REQUIRED, "必须"), (2, ""), (CLOSING, "。"))
+    graph = _path_graph((soft, required))
+    query = graph.match(_units("找酒店最好价格5元以下。"))
+    assert query.preferred == (0,) and _calculate(graph, query, None, 100)[1] == (1, 2)
+    missing = replace(graph, facts={key: value for key, value in graph.facts.items() if key != (1, 1)},
+                      postings={**graph.postings, (2, 1): tuple(row for row in graph.postings[2, 1] if row[1] != 1)})
+    assert _calculate(missing, query, None, 100)[1] == (1, 2)
+    query = graph.match(_units("找酒店最好价格10元以下，必须评分4分以上。"))
+    assert query.preferred == (0,) and _calculate(graph, query, None, 100)[1] == (2, 1)
+    with pytest.raises(ValueError):
+        replace(_calculate(graph, query, None, 100)[0], preferred=(1, 0))
+    repeated = (Condition(1, LE, 1000), Condition(2, GE, 400), Condition(1, LE, 1000))
+    assert normalize_conditions(repeated, (0,)) == (repeated[:2], ())
+    assert normalize_conditions(repeated, (0, 2)) == (repeated[:2], (0,))
 
 
 def test_property_clauses_compose_ordered_fields_and_share_only_observed_scope():

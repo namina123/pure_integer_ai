@@ -12,6 +12,7 @@ SCALE = 100
 MAX_VALUE = 1_000_000_000
 MAX_RESULTS = 8
 MAX_CONDITIONS = 4
+PREFERENCE_POSITIONS = 93456
 
 
 def fixed_spans(units, start):
@@ -95,13 +96,16 @@ class Selection:
     anchor: int = 0
     pool: tuple[int, ...] = ()
     pool_source: int = 0
+    preferred: tuple[int, ...] = ()
 
     def __post_init__(self):
         if (self.domain < 1 or not 1 <= self.limit <= MAX_RESULTS
                 or not 1 <= len(self.conditions) <= MAX_CONDITIONS or self.anchor < 0
                 or self.pool_source < 0 or (self.pool_source and not self.pool)
                 or (self.anchor and self.pool) or len(self.pool) > MAX_RESULTS
-                or len(set(self.pool)) != len(self.pool) or any(node < 1 for node in self.pool)):
+                or len(set(self.pool)) != len(self.pool) or any(node < 1 for node in self.pool)
+                or self.preferred != tuple(sorted(set(self.preferred)))
+                or any(not 0 <= index < len(self.conditions) for index in self.preferred)):
             raise ValueError("筛选缺域、界限或条件")
 
     def revise(self, condition):
@@ -116,15 +120,32 @@ class Selection:
             condition if item.field == condition.field else item for item in self.conditions))
 
 
-def intersect_conditions(selection, indexes, max_reads):
+def normalize_conditions(conditions, preferred):
+    """重复条件保留首次出现位置，任一必需出现确定其必要性。"""
+    unique = tuple(dict.fromkeys(conditions))
+    required = {item for index, item in enumerate(conditions) if index not in preferred}
+    optional = tuple(index for index, item in enumerate(unique) if item not in required)
+    return unique, optional
+
+
+def intersect_conditions(selection, indexes, max_reads, *, universe=()):
     """有界求交，缺失字段不产生正见证，保留证明所需读取数。"""
     sides = tuple(condition.postings(indexes.get((selection.domain, condition.field), ()))
                   for condition in selection.conditions)
     reads = sum(len(side) for side in sides)
     if reads > max_reads:
         return None
-    matching = set.intersection(*({entity for _, entity in side} for side in sides))
-    return tuple(sorted(matching)[:selection.limit]), reads
+    members = tuple({entity for _, entity in side} for side in sides)
+    required = tuple(side for index, side in enumerate(members) if index not in selection.preferred)
+    matching = set.intersection(*required) if required else set(universe)
+    ordered = tuple(sorted(matching))
+    if selection.preferred:
+        reads += len(ordered) * len(selection.preferred)
+        if reads > max_reads:
+            return None
+        ordered = tuple(sorted(ordered, key=lambda node: -sum(node in members[index]
+                              for index in selection.preferred)))
+    return ordered[:selection.limit], reads
 
 
 def order_entities(entities, values, field, direction):
