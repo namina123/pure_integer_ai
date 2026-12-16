@@ -137,7 +137,6 @@ def test_request_required_marker_ends_preference_and_all_soft_uses_the_domain():
     soft = ((REQUEST_CUE, "找"), (DOMAIN_NAME, "酒店"), (PREFERENCE, "最好"), (1, ""), (CLOSING, "。"))
     required = (*soft[:-1], (CONNECTOR, "，"), (REQUIRED, "必须"), (2, ""), (CLOSING, "。"))
     graph = _path_graph((soft, required))
-    assert graph.match(_units("找酒店最好价格5元以下。")) is not None
     query = graph.match(_units("找酒店最好价格5元以下。"))
     assert query.preferred == (0,) and _calculate(graph, query, None, 100)[1] == (1, 2)
     missing = replace(graph, facts={key: value for key, value in graph.facts.items() if key != (1, 1)},
