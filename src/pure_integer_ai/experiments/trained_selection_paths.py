@@ -39,6 +39,21 @@ def role_counts(roles):
     return tuple(roles.count(role) for role in COUNTED_ROLES)
 
 
+def valid_request_frame(group, counts):
+    """验证筛选框架的范围、角色计数和目标约束。"""
+    domain, limit, kind, *scope = group
+    return not (
+        domain < 1 or not 1 <= limit <= MAX_RESULTS or kind not in (0, 1, 2)
+        or len(scope) != kind or any(value < 0 for value in scope)
+        or (kind == 2 and (scope[0] not in (0, 1) or scope[1] > MAX_RESULTS))
+        or len(counts) != len(COUNTED_ROLES)
+        or any(not 0 <= value <= MAX_TURN_PARTS for value in counts)
+        or sum(counts) >= MAX_TURN_PARTS or not counts[0]
+        or (counts[1] != 1 if kind != 2 else counts[-1] != 1 or counts[1] != 0)
+        or (kind != 1 and any(counts[5:8])) or (kind != 2 and counts[-1])
+        or (kind == 1 and (counts[5] != 1 or sum(counts[6:8]) > 1)))
+
+
 def valid_condition_continuation(roles, displayed):
     """后段只补同一请求的条件，不能重开请求或切换目标和来源。"""
     if CONDITION_BOUNDARY not in roles:
@@ -74,15 +89,7 @@ def index_request_paths(frames, steps, forms, *, extended=False):
     goals, starts, preferences, markers = defaultdict(list), defaultdict(list), set(), defaultdict(set)
     for key in frames:
         group, counts = unpack_record(key, PATH_FRAME)
-        domain, limit, kind, *scope = group
-        if (domain < 1 or not 1 <= limit <= MAX_RESULTS or kind not in (0, 1, 2)
-                or len(scope) != kind or any(value < 0 for value in scope)
-                or (kind == 2 and (scope[0] not in (0, 1) or scope[1] > MAX_RESULTS))
-                or len(counts) != len(COUNTED_ROLES) or any(not 0 <= value <= MAX_TURN_PARTS for value in counts)
-                or sum(counts) >= MAX_TURN_PARTS or not counts[0]
-                or (counts[1] != 1 if kind != 2 else counts[-1] != 1 or counts[1] != 0)
-                or (kind != 1 and any(counts[5:8])) or (kind != 2 and counts[-1])
-                or (kind == 1 and (counts[5] != 1 or sum(counts[6:8]) > 1))):
+        if not valid_request_frame(group, counts):
             raise ValueError("局部筛选框架的请求或范围不完整")
         goals[group].append((counts, _identity(key)))
     for key in steps:

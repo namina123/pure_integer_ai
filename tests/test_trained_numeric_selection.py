@@ -179,6 +179,33 @@ def test_condition_positions_use_field_diversity_and_keep_the_original_read():
     assert read.rule.slots == (2, 2) and read.conditions == (Condition(2, GE, 400),)
 
 
+def test_request_path_support_threshold_is_explicit_and_strict():
+    """单条连接可供消融验证，非法请求形状仍被学习器排除。"""
+    from fit_crosswoz_request_extensions import fit_extended
+    from fit_crosswoz_request_paths import PathObservation
+
+    group = (2, 2, 0)
+    parts = ((REQUEST_CUE, 0, 1, _units("找")), (DOMAIN_NAME, 1, 3, _units("酒店")),
+             (1, 3, 3, ()), (CLOSING, 3, 4, _units("。")))
+    observation = PathObservation("one-family", 0, group, 1, 1, (), parts)
+
+    assert fit_extended((observation,)) == ({}, {})
+    frames, steps = fit_extended((observation,), minimum_support=1)
+    assert frames and steps
+    with pytest.raises(ValueError):
+        fit_extended((observation,), minimum_support=0)
+    with pytest.raises(ValueError):
+        fit_extended((observation,), minimum_support=True)
+
+    invalid_parts = (
+        (REQUEST_CUE, 0, 1, _units("找")), (DOMAIN_NAME, 1, 3, _units("餐馆")),
+        (NEARBY_CUE, 3, 5, _units("周边")), (ANCHOR_NAME, 5, 5, ()),
+        (ANCHOR_REFERENCE, 5, 6, _units("它")), (1, 6, 6, ()),
+    )
+    invalid = observation._replace(group=(3, 1, 1, 0), parts=invalid_parts)
+    assert fit_extended((invalid,), minimum_support=1) == ({}, {})
+
+
 def test_condition_continuation_links_same_target_and_rejects_a_second_request():
     """问式边界只续接同一目标的条件，并重新核对真实筛选结果。"""
     from fit_crosswoz_request_paths import align_path, path_course

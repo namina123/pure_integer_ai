@@ -19,11 +19,11 @@ from pure_integer_ai.experiments.trained_selection_paths import (
 from pure_integer_ai.experiments.trained_selection_turns import ANCHOR_NAME
 
 
-def fit_extended(observations, *, continuations=True):
+def fit_extended(observations, *, continuations=True, minimum_support=ORDINARY_SUPPORT):
     """两侧条件位置分别需要字段多样性以及跨会话和对象的重复证据。"""
     observations = tuple(row for row in observations if continuations
                          or all(role != CONDITION_BOUNDARY for role, *_ in row.parts))
-    frames, steps = fit(observations)
+    frames, steps = fit(observations, minimum_support=minimum_support)
     groups = {unpack_record(key, PATH_FRAME)[0] for key in frames}
     links = defaultdict(set)
     for row in observations:
@@ -44,15 +44,17 @@ def fit_extended(observations, *, continuations=True):
     for key, witnesses in sorted(links.items()):
         _, (left, _, right), _ = unpack_record(key, PATH_STEP)
         counts = len({family for family, *_ in witnesses}), len({node for _, node, *_ in witnesses})
-        if (min(counts) >= ORDINARY_SUPPORT
+        if (min(counts) >= minimum_support
                 and (left != CONDITION_ROLE or len({tag for _, _, tag, _ in witnesses}) >= 2)
                 and (right != CONDITION_ROLE or len({tag for *_, tag in witnesses}) >= 2)):
             steps[key] = counts
     return frames, steps
 
 
-def train(run, parent, source):
+def train(run, parent, source, *, minimum_support=ORDINARY_SUPPORT):
     """在继承完整父图的独立 K 盘目录中只写新增请求关系及包外账本。"""
+    if type(minimum_support) is not int or minimum_support < 1:
+        raise ValueError("请求路径支持门槛必须是正整数")
     run, parent, source = (path.resolve(strict=True) for path in (run, parent, source))
     if (any(path.drive.upper() != "K:" for path in (run, parent, source))
             or any(run == path or run in path.parents or path in run.parents for path in (parent, source))):
@@ -75,7 +77,7 @@ def train(run, parent, source):
     added = tuple(row for row in continued if any(role == CONDITION_BOUNDARY for role, *_ in row.parts))
     observations = {(row.family, row.turn, row.group): row for row in (*base, *added)}
     observations = tuple(observations[key] for key in sorted(observations))
-    frames, steps = fit_extended(observations)
+    frames, steps = fit_extended(observations, minimum_support=minimum_support)
     if not frames or not steps:
         raise ValueError("分句与条件位置缺少训练支持")
     records["request_extension_frame"] = tuple(sorted(frames))
@@ -85,7 +87,8 @@ def train(run, parent, source):
         "license_sha256": LICENSE_SHA, "train_sha256": TRAIN_SHA,
         "tables": {name: expected for _, name, expected in AREAS.values()},
         "parent_graph": bytes(identity).hex(), "parent_manifest": digest(parent / TRAINED_GRAPH_RELEASE_MANIFEST),
-        "request_extension_version": 1, "teacher_license": "CC0-1.0", "teacher_attribution": "zero_ai project authors",
+        "request_extension_version": 1, "minimum_support": minimum_support,
+        "teacher_license": "CC0-1.0", "teacher_attribution": "zero_ai project authors",
         "trainer": {name: digest(Path(__file__).with_name(name)) for name in (
             Path(__file__).name, "fit_crosswoz_request_paths.py", "fit_crosswoz_selection.py",
             "fit_crosswoz_nearby.py", "fit_crosswoz_mixed.py", "fit_crosswoz_bridges.py",
@@ -106,5 +109,6 @@ if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     for name in ("run", "parent", "source"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--minimum-support", type=int, default=ORDINARY_SUPPORT)
     args = parser.parse_args()
-    train(args.run, args.parent, args.source)
+    train(args.run, args.parent, args.source, minimum_support=args.minimum_support)

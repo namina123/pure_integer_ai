@@ -16,14 +16,14 @@ from fit_crosswoz_selection import (
     read_training, units, write_candidate_manifest, write_graph_records,
 )
 from fit_crosswoz_set_links import _ordered_conditions, _shown_list, value_lookup
-from pure_integer_ai.cognition.understanding.query_open_roles import pack_record
+from pure_integer_ai.cognition.understanding.query_open_roles import pack_record, unpack_record
 from pure_integer_ai.experiments.trained_graph_release import TRAINED_GRAPH_RELEASE_MANIFEST, _canonical_json
 from pure_integer_ai.experiments.trained_selection_graph import (
     PRESENTATION, PREFERENCE_INTRO, read_selection_graph, selection_graph_records,
 )
 from pure_integer_ai.experiments.trained_selection_paths import (
     CONDITION_BOUNDARY, PATH_FRAME, PATH_ROLES, REQUIRED, TARGET_CONTINUATION,
-    path_frame_key, path_step_key, role_counts, valid_condition_continuation,
+    path_frame_key, path_step_key, role_counts, valid_condition_continuation, valid_request_frame,
 )
 from pure_integer_ai.experiments.trained_selection_turns import (
     ANCHOR_NAME, CLOSING, CONNECTOR, DISPLAYED_REFERENCE, DOMAIN_NAME, MAX_LITERAL_WIDTH,
@@ -254,8 +254,10 @@ def observe(dialogues, graph, records, catalog, *, continuations=False):
     return tuple(sorted(observations)), stats
 
 
-def fit(observations):
-    """各局部连接和框架分别采用多会话、多对象的重复支持。"""
+def fit(observations, *, minimum_support=ORDINARY_SUPPORT):
+    """各局部连接和框架分别采用可审计的跨会话、跨对象支持门槛。"""
+    if type(minimum_support) is not int or minimum_support < 1:
+        raise ValueError("请求路径支持门槛必须是正整数")
     frames, steps = defaultdict(set), defaultdict(set)
     for row in observations:
         roles = tuple(role for role, *_ in row.parts)
@@ -270,10 +272,15 @@ def fit(observations):
         result = {}
         for key, witnesses in sorted(records.items()):
             counts = len({family for family, _ in witnesses}), len({node for _, node in witnesses})
-            if min(counts) >= ORDINARY_SUPPORT:
+            if min(counts) >= minimum_support:
                 result[key] = counts
         return result
-    return adopted(frames), adopted(steps)
+    learned_frames = adopted(frames)
+    learned_frames = {
+        key: counts for key, counts in learned_frames.items()
+        if valid_request_frame(*unpack_record(key, PATH_FRAME))
+    }
+    return learned_frames, adopted(steps)
 
 
 def write_learning(path, info, stats, observations, frames, steps):
