@@ -335,13 +335,14 @@ def write_graph_records(path, provenance, records):
         raise ValueError("整数图训练和冷读身份不同")
 
 
-def write_candidate_manifest(run, parent, source_id, relative):
+def write_candidate_manifest(run, parent, source_id, relative, *, component="selection_graph"):
     """登记新图和来源清单，其它训练后组件从只读父模型复用。"""
     base = load_trained_graph_release(parent, require_k_drive=True, verify_payload_hashes=False)
     target = run / "candidate"
     source_name = base.manifest["entry"]["source_manifest"]
     merged = _canonical_json({"format": "LOCAL_DEVELOPMENT_MODEL_IDENTITY_V1",
-                              "inherited": json.loads((parent / source_name).read_bytes()), "selection": source_id})
+                              "inherited": json.loads((parent / source_name).read_bytes()),
+                              component.removesuffix("_graph"): source_id})
     (target / source_name).write_bytes(merged)
     files = []
     for row in base.manifest["files"]:
@@ -356,7 +357,7 @@ def write_candidate_manifest(run, parent, source_id, relative):
         files.append({"path": name, "size_bytes": file.stat().st_size, "sha256": digest(file)})
     raw = _canonical_json(dict(base.manifest, release_id="conditional-dialogue",
                                files=sorted(files, key=lambda row: row["path"]),
-                               entry=dict(base.manifest["entry"], selection_graph=relative)))
+                               entry={**base.manifest["entry"], component: relative}))
     identity = sha256(raw).hexdigest()
     (target / TRAINED_GRAPH_RELEASE_DIGEST).write_bytes(identity.encode("ascii") + b"\n")
     (target / TRAINED_GRAPH_RELEASE_MANIFEST).write_bytes(raw)

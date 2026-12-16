@@ -301,6 +301,32 @@ def test_social_response_connectors_require_their_current_act():
         for condition in course.conditions)
 
 
+def test_observed_gratitude_composes_without_absorbing_other_clauses(tmp_path):
+    """学到的承接、语气和句尾保留顺序和整轮边界。"""
+    from dataclasses import replace
+
+    from fit_crosswoz_gratitude import align, fit
+
+    course = load_input_dialogue_act_course(_SOCIAL_COURSE, _SOCIAL_MANIFEST)
+    path = tmp_path / "input-dialogue-acts.sqlite3"
+    materialize_input_dialogue_act_graph(
+        course.lexemes, course.frames, path, source_identity=course.source_identity,
+        license_identity=course.license_identity, course_sha256=course.course_sha256)
+    parent = read_input_dialogue_act_graph(path)
+    openings = {ord("好"): (_values("好的，"),)}
+    seen = _values("好的，谢谢你了。")
+    frame, parts = read = align(parent, seen, openings)
+    assert parts == (_values("好的，"), _values("了"), _values("。"))
+    rows = tuple((f"family-{index}", 0, *read) for index in range(3))
+    assert fit(parent, rows[:2]) == (parent.lexemes, parent.frames)
+    lexemes, frames = fit(parent, rows)
+    candidate = replace(parent, lexemes=lexemes, frames=frames)
+    assert candidate.match(_values("感谢您")) == parent.match(_values("感谢您"))
+    assert candidate.match(_values("好的，多谢您了。")).response_feature_mask == RESPONSE_FEATURE_GRATITUDE
+    for raw in ("没说好的，谢谢你了。", "“好的，谢谢你了。”", "好的，谢谢你了。能查门票吗？", "谢谢了你。"):
+        assert candidate.match(_values(raw)) is None
+
+
 def test_help_request_graph_composes_heldout_forms_and_rejects_lookalikes(
         tmp_path):
     course = load_input_dialogue_act_course(_HELP_COURSE, _HELP_MANIFEST)
