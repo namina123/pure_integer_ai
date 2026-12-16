@@ -60,7 +60,7 @@ def path_course(domain, source, displayed=False):
     words = {}
     for group in original.values():
         for role, word in group:
-            words[word] = CONNECTOR if role == PREFERENCE else role
+            words[word] = role
     words.update((units(word), PREFERENCE) for word in PREFERENCE_WORDS)
     words.update((units(word), REQUIRED) for word in REQUIRED_WORDS)
     words.update((units(word), QUANTITY) for word in QUANTITY_WORDS)
