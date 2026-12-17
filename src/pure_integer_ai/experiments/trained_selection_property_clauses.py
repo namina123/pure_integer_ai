@@ -10,6 +10,9 @@ from pure_integer_ai.experiments.trained_selection_details import (
     DETAIL_JOIN, DETAIL_ROLES, MAX_DETAIL_FIELDS, PROPERTY, REFERENCE, TARGET_DOMAINS, VICINITY,
     compound_detail_scope, read_detail_members,
 )
+from pure_integer_ai.experiments.trained_selection_subject_clauses import (
+    SUBJECT_DESCRIPTION, full_name, subject_introductions,
+)
 from pure_integer_ai.experiments.trained_selection_turns import (
     ANCHOR_NAME, CLOSING, DOMAIN_NAME, MAX_LITERAL_WIDTH, MAX_PART_WIDTH, MAX_TURN_PARTS, MEMBER, OPENING,
 )
@@ -94,8 +97,9 @@ def index_property_clauses(keys, links, available):
     return PropertyClauses(dict(starts), dict(joins))
 
 
-def _clause_matches(clauses, units, start, names, widths, entities, remaining, *, signature=()):
+def _clause_matches(graph, clauses, units, start, remaining, *, signature=(), descriptions=None, focus=()):
     """沿分句原序匹配字面或唯一全名，同一预算覆盖每个展开状态。"""
+    names, widths, entities = graph._anchor_names, graph._anchor_widths, graph.entities
     candidates = clauses.starts.get(units[start], ())
     if not signature and units[start:start + 1] in widths:
         candidates = (*candidates, *clauses.starts.get(0, ()))
@@ -103,37 +107,55 @@ def _clause_matches(clauses, units, start, names, widths, entities, remaining, *
     for clause in candidates:
         if signature and (clause.source or clause.signature != signature):
             continue
-        stack = [(0, start, (), 0)]
+        if focus and (clause.source != focus[2] or clause.domain not in (0, focus[0])):
+            continue
+        if descriptions is not None and clause.source != ANCHOR_NAME:
+            continue
+        stack = [(0, start, (), 0, ())]
         while stack:
             if remaining <= 0:
                 return (), 0
             remaining -= 1
-            pos, cursor, spans, subject = stack.pop()
+            pos, cursor, spans, subject, links = stack.pop()
             if pos == len(clause.parts):
-                matches.append((cursor, clause, spans, subject))
+                matches.append((cursor, clause, spans, subject, links))
                 continue
             role, words = clause.parts[pos]
             if role == ANCHOR_NAME:
+                if descriptions is not None:
+                    end, node = full_name(graph, units, cursor)
+                    if node and end < len(units) and pos + 1 < len(clause.parts) and entities[node][0] == clause.domain:
+                        following = clause.parts[pos + 1][0]
+                        for word, identity in descriptions.get((clause.domain, following, units[end]), ()):
+                            if not remaining:
+                                return (), 0
+                            remaining -= 1
+                            after = end + len(word)
+                            if units[end:after] == word:
+                                layout = (*spans, (role, cursor, end), (SUBJECT_DESCRIPTION, end, after))
+                                stack.append((pos + 1, after, layout, node, (identity,)))
+                    continue
                 for width in widths.get(units[cursor:cursor + 1], ()):
                     end = cursor + width
                     anchors = names.get(units[cursor:end], ()) if end <= len(units) else ()
                     if len(anchors) == 1 and entities[anchors[0]][0] == clause.domain:
-                        stack.append((pos + 1, end, (*spans, (role, cursor, end)), anchors[0]))
+                        stack.append((pos + 1, end, (*spans, (role, cursor, end)), anchors[0], links))
             else:
                 for word in words:
                     end = cursor + len(word)
                     if units[cursor:end] == word:
-                        stack.append((pos + 1, end, (*spans, (role, cursor, end)), subject))
+                        stack.append((pos + 1, end, (*spans, (role, cursor, end)), subject, links))
     return tuple(matches), remaining
 
 
-def match_property_clauses(graph, clauses, units, remaining, *, allow_single=False, require_list=True):
+def match_property_clauses(graph, clauses, units, remaining, *, allow_single=False, require_list=True,
+                           descriptions=None, focus=()):
     """拼接已获证的分句及连接，竞争时返回零预算以结束整轮读取。"""
-    source = graph._anchor_names, graph._anchor_widths, graph.entities
-    heads, remaining = _clause_matches(clauses, units, 0, *source, remaining)
+    heads, remaining = _clause_matches(graph, clauses, units, 0, remaining, descriptions=descriptions, focus=focus)
     agenda = [(end, clause.domain, subject, (clause.field,), clause.signature, clause.signature[2], spans,
-               (clause.identity,)) for end, clause, spans, subject in heads if not (
-                   clause.signature[0] and not clause.signature[1])]
+               (*links, clause.identity)) for end, clause, spans, subject, links in heads
+              if not (clause.signature[0] and not clause.signature[1])
+              and (not focus or (focus[0], clause.field) in graph.detail_availability)]
     result = None
     continuations = {}
     while agenda:
@@ -147,7 +169,7 @@ def match_property_clauses(graph, clauses, units, remaining, *, allow_single=Fal
             if (asks and literal <= MAX_LITERAL_WIDTH and len(spans) <= MAX_TURN_PARTS
                     and compound_detail_scope(roles, fields, domain, allow_single=allow_single,
                                               require_list=require_list)):
-                semantic = domain, subject, fields
+                semantic = (focus[0], focus[1], fields) if focus else (domain, subject, fields)
                 candidate = semantic, spans, pack_record(PROPERTY_CHAIN, *proof)
                 if result and result[0] != semantic:
                     return None, 0
@@ -163,20 +185,21 @@ def match_property_clauses(graph, clauses, units, remaining, *, allow_single=Fal
             address = start, following
             if address not in continuations:
                 continuations[address], remaining = _clause_matches(
-                    clauses, units, start, *source, remaining, signature=following)
+                    graph, clauses, units, start, remaining, signature=following)
                 if remaining <= 0:
                     return None, 0
-            for stop, clause, tail, _ in continuations[address]:
-                if clause.field not in fields and (domain, clause.field) in graph.detail_availability:
+            for stop, clause, tail, _, _ in continuations[address]:
+                subject_domain = focus[0] if focus else domain
+                if clause.field not in fields and (subject_domain, clause.field) in graph.detail_availability:
                     agenda.append((stop, domain, subject, (*fields, clause.field), following,
                                    asks or question or following[2], (*spans, (DETAIL_JOIN, end, start), *tail),
                                    (*proof, bridge, clause.identity)))
     return result, remaining
 
 
-def match_attribute_clauses(graph, clauses, openings, units, remaining):
+def match_attribute_clauses(graph, clauses, openings, units, remaining, *, subjects=None):
     """在同一预算中消费有序开场和属性请求，保留完整原跨度。"""
-    starts = [(0, (), ())]
+    starts = [(0, (), (), ())]
     if openings:
         for word, identity in openings.get(units[0], ()):
             if not remaining:
@@ -184,11 +207,24 @@ def match_attribute_clauses(graph, clauses, openings, units, remaining):
             remaining -= 1
             end = len(word)
             if end < len(units) and units[:end] == word:
-                starts.append((end, ((OPENING, 0, end),), (identity,)))
+                starts.append((end, ((OPENING, 0, end),), (identity,), ()))
+    if subjects is not None:
+        for start, head, identities, _ in tuple(starts):
+            introduced, remaining = subject_introductions(graph, subjects, units, start, remaining)
+            starts.extend((end, (*head, *layout), (*identities, identity), focus)
+                          for end, layout, identity, focus in introduced)
+            if not remaining:
+                return None, 0
     result = None
-    for start, head, identities in starts:
+    for start, head, identities, focus in starts:
+        descriptions = None
+        if subjects is not None and not focus:
+            if not subjects.descriptions:
+                continue
+            descriptions = subjects.descriptions
         read, remaining = match_property_clauses(
-            graph, clauses, units[start:], remaining, allow_single=True, require_list=False)
+            graph, clauses, units[start:], remaining, allow_single=True, require_list=False,
+            descriptions=descriptions, focus=focus)
         if not remaining:
             return None, 0
         if read is None:

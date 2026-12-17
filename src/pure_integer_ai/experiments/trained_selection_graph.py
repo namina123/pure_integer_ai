@@ -26,6 +26,7 @@ from pure_integer_ai.experiments.trained_selection_property_clauses import (
 from pure_integer_ai.experiments.trained_selection_paths import (
     PATH_CHAIN, PATH_ROLES, REQUIRED, RequestPaths, index_request_paths, match_request_paths, preference_markers,
 )
+from pure_integer_ai.experiments.trained_selection_subject_clauses import AttributeSubjects, index_attribute_subjects
 from pure_integer_ai.experiments.trained_selection_turns import (
     ANCHOR_NAME, CONNECTOR, DISPLAYED_REFERENCE, DISPLAYED_SCOPE, DISPLAYED_TURN, LEADING_CLAUSE, MAX_LITERAL_WIDTH,
     NEARBY_SCOPE, NEARBY_TURN, PREFERENCE, TRAILING_CLAUSE, TURN,
@@ -44,7 +45,8 @@ OPTIONAL_TABLES = ("links", "turns", "directory", "detail_turn",
                    "displayed_extension", "displayed_condition_group", "displayed_condition_binding",
                    "directory_clause", "directory_link", "request_frame", "request_step",
                    "request_extension_frame", "request_extension_step",
-                   "attribute_clause", "attribute_link", "attribute_opening")
+                   "attribute_clause", "attribute_link", "attribute_opening", "attribute_description",
+                   "attribute_introduction", "attribute_subject_clause", "attribute_subject_link")
 MAX_INPUT = 256
 MAX_VISITS = 4096
 INTRO, SEPARATOR, EMPTY, DETAIL_INTRO, DETAIL_PARTIAL = range(1, 6)
@@ -217,6 +219,7 @@ class TrainedSelectionGraph:
     request_extensions: RequestPaths | None = None
     attribute_clauses: PropertyClauses | None = None
     attribute_openings: dict = field(default_factory=dict)
+    attribute_subjects: tuple[PropertyClauses, AttributeSubjects] | None = None
     _all_turns: tuple = field(init=False, repr=False, compare=False)
     _turn_starts: tuple = field(init=False, repr=False, compare=False)
     _condition_starts: tuple = field(init=False, repr=False, compare=False)
@@ -231,7 +234,8 @@ class TrainedSelectionGraph:
         all_turns = self.turns + self.nearby_turns + self.displayed_turns
         names, widths = defaultdict(list), defaultdict(set)
         if (self.nearby_turns or self.property_clauses or self.directory_clauses or self.attribute_clauses
-                or self.request_paths or self.request_extensions or any(role == ANCHOR_NAME for items in
+                or self.attribute_subjects or self.request_paths or self.request_extensions
+                or any(role == ANCHOR_NAME for items in
                                     chain(self.detail_turns.values(), self.compound_details.values())
                                     for _, _, parts, _ in items for role, _ in parts)):
             for node, (_, name) in sorted(self.entities.items()):
@@ -339,7 +343,12 @@ class TrainedSelectionGraph:
             if request is not None:
                 return request
         if request is None and remaining and self.attribute_clauses is not None:
-            read, _ = match_attribute_clauses(self, self.attribute_clauses, self.attribute_openings, units, remaining)
+            read, remaining = match_attribute_clauses(self, self.attribute_clauses, self.attribute_openings, units, remaining)
+            if read is not None:
+                return self._property_request(read, units)
+        if request is None and remaining and self.attribute_subjects is not None:
+            clauses, subjects = self.attribute_subjects
+            read, _ = match_attribute_clauses(self, clauses, self.attribute_openings, units, remaining, subjects=subjects)
             return self._property_request(read, units)
         return self._with_preferences(request, units, remaining)
 
@@ -598,6 +607,19 @@ def read_selection_graph(path):
     if not attribute_keys and (attribute_links or attribute_openings):
         raise ValueError("属性问式增量缺少分句")
     attribute_clauses = index_property_clauses(attribute_keys, attribute_links, available) if attribute_keys else None
+    subject_keys, subject_links = records.get("attribute_subject_clause", ()), records.get("attribute_subject_link", ())
+    descriptions, introductions = records.get("attribute_description", ()), records.get("attribute_introduction", ())
+    subject_clauses = attribute_subjects = None
+    if descriptions or introductions:
+        if not attribute_keys:
+            raise ValueError("对象关系增量缺少父属性分句")
+        subject_clauses = index_property_clauses(
+            tuple(sorted(set(clause_keys + directory_keys + attribute_keys + subject_keys))),
+            tuple(sorted(set(clause_links + directory_links + attribute_links + subject_links))), available)
+        attribute_subjects = subject_clauses, index_attribute_subjects(
+            descriptions, introductions, subject_clauses, {domain for domain, _ in entities.values()})
+    elif subject_keys or subject_links:
+        raise ValueError("同轮对象分句缺少绑定关系")
     nearby_keys = records.get("nearby_turn", ())
     if any(key[:1] != (NEARBY_TURN,) for key in nearby_keys):
         raise ValueError("邻接筛选表包含其他义务")
@@ -626,7 +648,7 @@ def read_selection_graph(path):
     group_fields = {field for entries in chain(detail_turns.values(), compound_details.values())
                     for _, fields, _, _ in entries
                     if isinstance(fields, tuple) for field in fields}
-    for clauses in (property_clauses, directory_clauses, attribute_clauses):
+    for clauses in (property_clauses, directory_clauses, attribute_clauses, subject_clauses):
         if clauses is not None:
             group_fields.update(clause.field for entries in clauses.starts.values() for clause in entries)
     if group_fields and not ({(DETAIL_UNKNOWN,), (DETAIL_FIELD_SEPARATOR,)}
@@ -649,4 +671,5 @@ def read_selection_graph(path):
                                  presentation, composed, turns, directory, detail_turns, typed_witnesses,
                                  frozenset(available), nearby_turns, displayed_turns, condition_turns,
                                  compound_details, property_clauses, tuple(dict.fromkeys((*extensions, *extended_groups))),
-                                 directory_clauses, request_paths, request_extensions, attribute_clauses, attribute_openings)
+                                 directory_clauses, request_paths, request_extensions, attribute_clauses, attribute_openings,
+                                 attribute_subjects)

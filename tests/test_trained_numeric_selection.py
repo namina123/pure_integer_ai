@@ -36,8 +36,12 @@ from pure_integer_ai.experiments.trained_selection_runtime import (
     selection_hypothesis,
 )
 from pure_integer_ai.experiments.trained_selection_property_clauses import (
-    PROPERTY_CHAIN, index_attribute_openings, index_property_clauses, property_clause_key, property_link_key,
+    PROPERTY_CHAIN, index_attribute_openings, index_property_clauses, match_attribute_clauses, property_clause_key, property_link_key,
     property_signature,
+)
+from pure_integer_ai.experiments.trained_selection_subject_clauses import (
+    INTRODUCTION_BOUNDARY, INTRODUCTION_CUE, SUBJECT_DESCRIPTION, description_key, index_attribute_subjects,
+    introduction_key,
 )
 from pure_integer_ai.experiments.trained_selection_paths import (
     CONDITION_BOUNDARY, CONDITION_ROLE, REQUIRED, TARGET_CONTINUATION,
@@ -694,6 +698,63 @@ def test_attribute_clauses_reopen_only_delivered_object_across_restarts(tmp_path
         turn = memory.append("地址？", speaker_kind=1)
         observation = memory.intake.result_for_source(turn.source).observation_ref
         assert previous_selection(graph, memory, observation, request=graph.match(_units("地址？"))) is None
+
+
+def test_named_description_and_same_turn_introduction_reuse_the_bound_object(tmp_path):
+    """同指部件保留原序，不能更换显式对象、跨域或授权引述。"""
+    source = (7,) * 32
+    entities = {1: (2, _units("甲旅店")), 2: (2, _units("乙旅店")), 3: (1, _units("丙园"))}
+    values = (pack_record(DIRECTORY_VALUE, (1, ADDRESS, TEXT, 1), source, _units("甲路1号")),
+              pack_record(DIRECTORY_VALUE, (1, TELEPHONE, IDENTIFIER, 1), source, _units("010-55550100")))
+    directory = dict(read_directory_value(value, entities) for value in values)
+    available = frozenset((domain, field) for domain in (0, 1, 2) for field in (ADDRESS, TELEPHONE))
+    normal = ((PROPERTY, (_units("地址"),)), (CLOSING, (_units("？"),)))
+    records = (
+        property_clause_key(2, ADDRESS, 1, ((ANCHOR_NAME, ()), *normal)),
+        property_clause_key(1, ADDRESS, 1, ((DOMAIN_NAME, (_units("这个景点的"),)), *normal)),
+        property_clause_key(0, ADDRESS, 1, ((REFERENCE, (_units("它的"),)), *normal)),
+        property_clause_key(0, TELEPHONE, 1, ((PROPERTY, (_units("电话"),)), normal[-1])),
+    )
+    clauses = index_property_clauses(records, (), available)
+    desc = description_key(2, PROPERTY, _units("这家旅店的"))
+    intro = introduction_key(2, REFERENCE, _units("就去"), _units("吧，"))
+    wrong = introduction_key(2, DOMAIN_NAME, _units("就去"), _units("吧，"))
+    with pytest.raises(ValueError, match="回指角色"):
+        index_attribute_subjects((desc,), (wrong,), clauses, {1, 2})
+    subjects = index_attribute_subjects((desc,), (intro,), clauses, {1, 2})
+    graph = TrainedSelectionGraph(
+        source, {}, (), entities, {}, {}, {(DETAIL_FIELD_LABEL, ADDRESS): _units("地址："),
+                                           (DETAIL_FIELD_LABEL, TELEPHONE): _units("电话："),
+                                           (DETAIL_FIELD_SEPARATOR,): _units("。"), (SEPARATOR,): _units("、")},
+        directory=directory, detail_availability=available, attribute_clauses=clauses,
+        attribute_subjects=(clauses, subjects),
+    )
+    described = "甲旅店这家旅店的地址？"
+    introduced = "就去甲旅店吧，它的地址？"
+    for text, roles in ((described, (ANCHOR_NAME, SUBJECT_DESCRIPTION, PROPERTY, CLOSING)),
+                        (introduced, (INTRODUCTION_CUE, ANCHOR_NAME, INTRODUCTION_BOUNDARY,
+                                      REFERENCE, PROPERTY, CLOSING))):
+        request = graph.match(_units(text))
+        assert request.subject == 1 and request.rule.detail_fields() == (ADDRESS,)
+        assert tuple(role for role, *_ in request.layout) == roles
+        assert len(unpack_record(request.links, PROPERTY_CHAIN)) == 2
+        assert replace(graph, attribute_subjects=None).match(_units(text)) is None
+    for conflicting in ("甲旅店这个景点的地址？", "丙园这家旅店的地址？", "就去甲旅店吧，这个景点的地址？",
+                        "就去甲旅店吧，乙旅店地址？", "不想去甲旅店吧，它的地址？", "「就去甲旅店吧，它的地址？」",
+                        "这家旅店的甲旅店地址？", "就去甲旅店吧，它的地址？还是算了。"):
+        assert graph.match(_units(conflicting)) is None
+    duplicate = replace(graph, entities={**entities, 4: (1, entities[1][1])})
+    assert all(duplicate.match(_units(text)) is None for text in (described, introduced))
+    overlapping = replace(graph, entities={**entities, 4: (1, _units("甲旅店这家"))})
+    assert overlapping.match(_units(described)) is None
+    assert match_attribute_clauses(graph, clauses, {}, _units(introduced), 1, subjects=subjects) == (None, 0)
+    projector = TrainedInputStructureProjector(())
+    session = tmp_path / "same-turn.sqlite3"
+    with TrainedDialogueMemoryGraph(session, input_projector=projector) as memory:
+        _selection_turn(graph, memory, introduced, "地址：甲路1号")
+    with TrainedDialogueMemoryGraph(session, input_projector=projector) as memory:
+        _, prior = _selection_turn(graph, memory, "电话？", "电话：010-55550100", resume=True)
+        assert prior.entities == (1,)
 
 
 def test_single_directory_clause_delivers_a_list_for_cold_followup(tmp_path):

@@ -117,7 +117,7 @@ def _missing(slot, field, area, value, reply):
 
 
 def observe(dialogues, graph, catalog, *, course_for=course, include_single=False, local_endings=False,
-            require_list=True, leading_clauses=()):
+            require_list=True, leading_clauses=(), aligner=_align):
     """收集原序布局、逐字段见证和区分不齐备的分母。"""
     names = {(domain, word): node for node, (domain, word) in graph.entities.items()}
     copies = Counter(word for _, word in graph.entities.values())
@@ -187,8 +187,8 @@ def observe(dialogues, graph, catalog, *, course_for=course, include_single=Fals
                          key=len, default="")
             if prefix and named and raw.index(named) < len(prefix):
                 continue
-            match = _align(raw[len(prefix):], domain, named, frozenset(field_support), courses[address],
-                           include_single=include_single, local_endings=local_endings, require_list=require_list)
+            match = aligner(raw[len(prefix):], domain, named, frozenset(field_support), courses[address],
+                            include_single=include_single, local_endings=local_endings, require_list=require_list)
             if match is None:
                 continue
             scope, fields, parts = match
