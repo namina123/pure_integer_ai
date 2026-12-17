@@ -33,7 +33,7 @@ from pure_integer_ai.experiments.trained_response_delivery import (
 from pure_integer_ai.experiments.trained_selection_details import DISPLAYED_LIST, NEARBY_FIELDS, TARGET_DOMAINS
 from pure_integer_ai.experiments.trained_selection_graph import (
     DETAIL_FIELD_LABEL, DETAIL_FIELD_SEPARATOR, DETAIL_INTRO, DETAIL_PARTIAL, DETAIL_UNKNOWN, EMPTY, FACT, INTRO,
-    PREFERENCE_INTRO, SEPARATOR,
+    PREFERENCE_INTRO, SEPARATOR, SelectionRequest,
 )
 from pure_integer_ai.experiments.trained_selection_turns import DISPLAYED_SCOPE
 
@@ -147,7 +147,7 @@ def _directory_lists(graph, subject, fields, witnesses):
 
 def _active_selection(graph, active, entities):
     """重读旧筛选范围、邻接锚点或显式集合，核对当前图内身份。"""
-    (domain, limit, *scope), *conditions = unpack_record(active, ACTIVE)
+    (domain, limit, *scope), *conditions = active
     anchor, pool, pool_source = 0, (), 0
     if scope and scope[0] == DISPLAYED_SCOPE and len(scope) > 1:
         (pool_source,), pool = unpack_record(tuple(scope), DISPLAYED_SCOPE)
@@ -172,8 +172,25 @@ def _active_selection(graph, active, entities):
     return selection
 
 
-def previous_selection(graph, memory, current, *, for_displayed=False):
-    """恢复紧邻的同会话交付，逐件核对现图身份、原输入和使用关系。"""
+@dataclass(frozen=True, slots=True)
+class _DeliveredRequest:
+    """紧邻 Episode 内经过当前图及原输入复核的交付记录。"""
+
+    observation: ObjectIdentity
+    delivery: tuple
+    request: SelectionRequest
+    active: tuple
+    prior: tuple
+    entities: tuple
+    witnesses: tuple
+    reads: tuple
+    listed: tuple
+    adopted: frozenset
+    inputs: MemoryActiveStructures
+
+
+def _read_previous_delivery(graph, memory, current):
+    """定位紧邻事实交付，核对同会话源、版本、图身份和原问 O/H/E。"""
     current_source = observation_reference_source(current)
     if (current_source.owner != memory.owner or current_source.source_id != memory.source_id
             or current_source.document_id <= 2):
@@ -209,43 +226,90 @@ def previous_selection(graph, memory, current, *, for_displayed=False):
     if (restored is None or restored[0].key() != request or unpack_record(envelope[4], 1) != adopted
             or not evidence_keys(restored[1]).issubset(adopted)):
         return None
-    prior_request = restored[0]
-    rule = prior_request.rule
-    subject = prior_request.subject
+    return _DeliveredRequest(original, delivery.stable_key(), restored[0], unpack_record(active, ACTIVE), prior,
+                             entities, unpack_record(witnesses, FACT), reads, tuple(listed), frozenset(adopted), restored[1])
+
+
+def _attribute_focus_domain(graph, answered):
+    """复核唯一对象和按原问序实际交付的非邻接属性。"""
+    rule = answered.request.rule
+    fields = rule.detail_fields()
+    domain = graph.entities.get(answered.entities[0], (0,))[0] if len(answered.entities) == 1 else 0
+    subject = answered.request.subject
+    if (rule.kind != DETAIL or any(field in TARGET_DOMAINS for field in fields) or not domain
+            or rule.domain not in (0, domain) or answered.active != ((domain, 1),)
+            or answered.listed != (_list_proof(()) if subject else ())
+            or bool(subject) == bool(answered.prior) or (subject and answered.entities != (subject,))):
+        return 0
+    expected, reads = _detail_evidence(graph, answered.entities[0], fields)
+    return domain if expected and (answered.witnesses, answered.reads) == (expected, (reads,)) else 0
+
+
+def previous_selection(graph, memory, current, *, request=None, for_displayed=False):
+    """从紧邻交付恢复当前义务允许的对象或筛选状态。"""
+    answered = _read_previous_delivery(graph, memory, current)
+    if answered is None:
+        return None
+    if request is not None:
+        for_displayed = bool(request.displayed)
+        if request.rule.kind == DETAIL and not any(field in TARGET_DOMAINS for field in request.rule.detail_fields()):
+            domain = _attribute_focus_domain(graph, answered)
+        else:
+            domain = 0
+        if domain:
+            if request.rule.domain not in (0, domain):
+                return None
+            required = evidence_keys(answered.inputs)
+            if answered.prior:
+                before = _read_previous_delivery(graph, memory, answered.observation)
+                if (before is None or before.delivery != answered.prior or before.entities != answered.entities
+                        or not _attribute_focus_domain(graph, before)):
+                    return None
+                required.update(evidence_keys(before.inputs))
+            if answered.adopted != required:
+                return None
+            return DeliveredSelection(None, answered.entities, answered.delivery, answered.inputs)
+
+    rule = answered.request.rule
+    subject = answered.request.subject
+    entities = answered.entities
     selection = None
     if subject:
-        if (rule.kind != DETAIL or prior or entities != (subject,)
-                or unpack_record(active, ACTIVE) != ((rule.domain, 1),)):
+        if (rule.kind != DETAIL or answered.prior or entities != (subject,)
+                or answered.active != ((rule.domain, 1),)):
             return None
     else:
-        selection = _active_selection(graph, active, entities)
+        if len(answered.active) < 2:
+            return None
+        selection = _active_selection(graph, answered.active, entities)
         if selection is None:
             return None
     if rule.kind == DETAIL and any(field in TARGET_DOMAINS for field in rule.detail_fields()):
         if (not for_displayed or len(entities) != 1
-                or (not subject and (not prior or rule.domain not in (0, selection.domain)))):
+                or (not subject and (not answered.prior or rule.domain not in (0, selection.domain)))):
             return None
         if not subject and rule.slots:
-            before = previous_selection(graph, memory, original)
-            if (before is None or (before.delivery, before.selection, before.entities) != (prior, selection, entities)
-                    or set(adopted) != evidence_keys(restored[1]) | evidence_keys(before.inputs)):
+            before = previous_selection(graph, memory, answered.observation)
+            if (before is None or (before.delivery, before.selection, before.entities) != (
+                    answered.prior, selection, entities)
+                    or answered.adopted != evidence_keys(answered.inputs) | evidence_keys(before.inputs)):
                 return None
         expected, cost = _detail_evidence(graph, entities[0], rule.detail_fields())
-        if not expected or reads != (cost,) or unpack_record(witnesses, FACT) != expected:
+        if not expected or (answered.witnesses, answered.reads) != (expected, (cost,)):
             return None
         lists = _directory_lists(graph, entities[0], rule.detail_fields(), expected)
         proof = _list_proof(lists) if subject or rule.slots else ()
-        if tuple(listed) != proof:
+        if answered.listed != proof:
             return None
-        return DeliveredSelection(None, (), delivery.stable_key(), restored[1], lists)
-    if subject or listed:
+        return DeliveredSelection(None, (), answered.delivery, answered.inputs, lists)
+    if subject or answered.listed:
         return None
     lists = ()
     if for_displayed and rule.kind in (FIND, REVISE, ORDER) and entities:
         source = selection.anchor or selection.pool_source
         field = NEARBY_FIELDS[selection.domain] if source else 0
         lists = (DisplayedList(selection.domain, source, field, entities),)
-    return DeliveredSelection(selection, entities, delivery.stable_key(), restored[1], lists)
+    return DeliveredSelection(selection, entities, answered.delivery, answered.inputs, lists)
 
 
 def _displayed_selection(request, prior):
@@ -314,9 +378,8 @@ def _select_members(graph, selection, members):
 def _calculate(graph, request, prior, budget):
     """执行本轮义务。修订重新查询原域，排序和追问只取前次交付对象。"""
     rule = request.rule
-    if rule.kind == DETAIL and getattr(request, "subject", 0):
-        witnesses, reads = _detail_evidence(graph, request.subject, rule.detail_fields())
-        return (None, (request.subject,), witnesses, reads) if witnesses and reads <= budget else None
+    if rule.kind == DETAIL:
+        return _calculate_detail(graph, request, prior, budget)
     if rule.kind == FIND:
         if getattr(request, "displayed", ()):
             selection = _displayed_selection(request, prior)
@@ -360,14 +423,7 @@ def _calculate(graph, request, prior, budget):
             return None
         reads = len(entities)
     else:
-        entities = prior.entities
-        if len(entities) != 1 or rule.domain not in (0, selection.domain):
-            return None
-        fields = rule.detail_fields()
-        if rule.slots and any((selection.domain, field) not in graph.detail_availability for field in fields):
-            return None
-        witnesses, reads = _detail_evidence(graph, entities[0], fields)
-        return (selection, entities, witnesses, reads) if witnesses and reads <= budget else None
+        return None
     coordinates = tuple((item.field, item.lower if item.operation >= CATEGORY else 0)
                         for item in selection.conditions)
     if rule.kind == ORDER:
@@ -381,6 +437,26 @@ def _calculate(graph, request, prior, budget):
         for entity in entities for field, value in coordinates
         if ((entity, field, value) in graph.typed_witnesses if value else (entity, field) in graph.facts))
     return selection, entities, witnesses, reads
+
+
+def _calculate_detail(graph, request, prior, budget):
+    """只为本轮具名或紧邻交付的唯一对象查当前图字段。"""
+    rule = request.rule
+    fields = rule.detail_fields()
+    subject = getattr(request, "subject", 0)
+    selection = None
+    if not subject:
+        if prior is None or len(prior.entities) != 1:
+            return None
+        subject, = prior.entities
+        selection = prior.selection
+        domain = graph.entities.get(subject, (0,))[0]
+        if (not domain or rule.domain not in (0, domain) or (selection is not None and selection.domain != domain)
+                or (selection is None and any(field in TARGET_DOMAINS for field in fields))
+                or (rule.slots and any((domain, field) not in graph.detail_availability for field in fields))):
+            return None
+    witnesses, reads = _detail_evidence(graph, subject, fields)
+    return (selection, (subject,), witnesses, reads) if witnesses and reads <= budget else None
 
 
 def _detail_evidence(graph, entity, fields):
@@ -451,7 +527,7 @@ def _response(graph, request, prior, observation, dependencies, budget):
             field in TARGET_DOMAINS for field in rule.detail_fields()))):
         listed = _list_proof(_directory_lists(graph, entities[0], rule.detail_fields(), witnesses))
     if selection is None:
-        active = pack_record(ACTIVE, (rule.domain, 1))
+        active = pack_record(ACTIVE, (graph.entities[entities[0]][0], 1))
     else:
         scope = (selection.anchor,) if selection.anchor else ()
         if selection.pool:
@@ -513,7 +589,7 @@ def _current_response(graph, memory, observation, budget):
     if current is None:
         return None
     request, active = current
-    prior = (previous_selection(graph, memory, observation, for_displayed=bool(request.displayed))
+    prior = (previous_selection(graph, memory, observation, request=request)
              if request.needs_previous() else None)
     dependencies = evidence_keys(active)
     if prior is not None:

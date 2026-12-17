@@ -11,7 +11,7 @@ from pure_integer_ai.experiments.trained_selection_details import (
     compound_detail_scope, read_detail_members,
 )
 from pure_integer_ai.experiments.trained_selection_turns import (
-    ANCHOR_NAME, CLOSING, DOMAIN_NAME, MAX_LITERAL_WIDTH, MAX_PART_WIDTH, MAX_TURN_PARTS, MEMBER,
+    ANCHOR_NAME, CLOSING, DOMAIN_NAME, MAX_LITERAL_WIDTH, MAX_PART_WIDTH, MAX_TURN_PARTS, MEMBER, OPENING,
 )
 from pure_integer_ai.storage.integer_codec import encode_integer_tuple
 
@@ -127,7 +127,7 @@ def _clause_matches(clauses, units, start, names, widths, entities, remaining, *
     return tuple(matches), remaining
 
 
-def match_property_clauses(graph, clauses, units, remaining, *, allow_single=False):
+def match_property_clauses(graph, clauses, units, remaining, *, allow_single=False, require_list=True):
     """拼接已获证的分句及连接，竞争时返回零预算以结束整轮读取。"""
     source = graph._anchor_names, graph._anchor_widths, graph.entities
     heads, remaining = _clause_matches(clauses, units, 0, *source, remaining)
@@ -145,7 +145,8 @@ def match_property_clauses(graph, clauses, units, remaining, *, allow_single=Fal
             roles = tuple(role for role, _, _ in spans)
             literal = sum(right - left for role, left, right in spans if role != PROPERTY)
             if (asks and literal <= MAX_LITERAL_WIDTH and len(spans) <= MAX_TURN_PARTS
-                    and compound_detail_scope(roles, fields, domain, allow_single=allow_single)):
+                    and compound_detail_scope(roles, fields, domain, allow_single=allow_single,
+                                              require_list=require_list)):
                 semantic = domain, subject, fields
                 candidate = semantic, spans, pack_record(PROPERTY_CHAIN, *proof)
                 if result and result[0] != semantic:
@@ -171,3 +172,47 @@ def match_property_clauses(graph, clauses, units, remaining, *, allow_single=Fal
                                    asks or question or following[2], (*spans, (DETAIL_JOIN, end, start), *tail),
                                    (*proof, bridge, clause.identity)))
     return result, remaining
+
+
+def match_attribute_clauses(graph, clauses, openings, units, remaining):
+    """在同一预算中消费有序开场和属性请求，保留完整原跨度。"""
+    starts = [(0, (), ())]
+    if openings:
+        for word, identity in openings.get(units[0], ()):
+            if not remaining:
+                return None, 0
+            remaining -= 1
+            end = len(word)
+            if end < len(units) and units[:end] == word:
+                starts.append((end, ((OPENING, 0, end),), (identity,)))
+    result = None
+    for start, head, identities in starts:
+        read, remaining = match_property_clauses(
+            graph, clauses, units[start:], remaining, allow_single=True, require_list=False)
+        if not remaining:
+            return None, 0
+        if read is None:
+            continue
+        semantic, spans, proof = read
+        layout = (*head, *((role, start + left, start + right) for role, left, right in spans))
+        if (len(layout) > MAX_TURN_PARTS
+                or sum(right - left for role, left, right in layout if role != PROPERTY) > MAX_LITERAL_WIDTH):
+            continue
+        if result and result[0] != semantic:
+            return None, 0
+        candidate = semantic, layout, pack_record(PROPERTY_CHAIN, *identities, *unpack_record(proof, PROPERTY_CHAIN))
+        if result is None or candidate < result:
+            result = candidate
+    return result, remaining
+
+
+def index_attribute_openings(keys):
+    """回读有边界的前置分句，恢复其整数图身份。"""
+    starts = defaultdict(list)
+    for key in keys:
+        word, = unpack_record(key, OPENING)
+        if not 1 <= len(word) <= MAX_PART_WIDTH:
+            raise ValueError("属性问式的前置分句长度无效")
+        validate_unicode_scalars(word)
+        starts[word[0]].append((word, _identity(key)))
+    return dict(starts)

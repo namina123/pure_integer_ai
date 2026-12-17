@@ -2177,7 +2177,7 @@ class TrainedGraphQueryBridge:
             request = selection_request(self.selection_graph, input_structure)
             if request is not None and request.needs_previous():
                 prior = previous_selection(self.selection_graph, self.memory, self._input_observation_ref,
-                                           for_displayed=bool(request.displayed))
+                                           request=request)
                 if prior is not None:
                     selected = _merge_memory_active_structures(selected, prior.inputs)
         # Open predicate-covered relations may produce category-6/7 Memory

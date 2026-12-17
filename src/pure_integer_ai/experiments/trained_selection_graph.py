@@ -21,7 +21,7 @@ from pure_integer_ai.experiments.trained_selection_details import (
     read_directory_value,
 )
 from pure_integer_ai.experiments.trained_selection_property_clauses import (
-    PropertyClauses, index_property_clauses, match_property_clauses,
+    PropertyClauses, index_attribute_openings, index_property_clauses, match_attribute_clauses, match_property_clauses,
 )
 from pure_integer_ai.experiments.trained_selection_paths import (
     PATH_CHAIN, PATH_ROLES, REQUIRED, RequestPaths, index_request_paths, match_request_paths, preference_markers,
@@ -43,7 +43,8 @@ OPTIONAL_TABLES = ("links", "turns", "directory", "detail_turn",
                    "condition_group", "condition_binding", "compound_detail", "property_clause", "property_link",
                    "displayed_extension", "displayed_condition_group", "displayed_condition_binding",
                    "directory_clause", "directory_link", "request_frame", "request_step",
-                   "request_extension_frame", "request_extension_step")
+                   "request_extension_frame", "request_extension_step",
+                   "attribute_clause", "attribute_link", "attribute_opening")
 MAX_INPUT = 256
 MAX_VISITS = 4096
 INTRO, SEPARATOR, EMPTY, DETAIL_INTRO, DETAIL_PARTIAL = range(1, 6)
@@ -147,7 +148,6 @@ class SelectionRule:
             DETAIL: not (rule.limit or rule.direction) and (
                 (rule.field > 0 and not slots)
                 or (rule.field == 0 and 1 <= len(slots) <= MAX_DETAIL_FIELDS
-                    and (len(slots) > 1 or slots[0] in TARGET_DOMAINS)
                     and len(set(slots)) == len(slots))),
         }
         if (not valid.get(rule.kind) or len(gaps) != len(slots) + 1 or not any(gaps)
@@ -215,6 +215,8 @@ class TrainedSelectionGraph:
     directory_clauses: PropertyClauses | None = None
     request_paths: RequestPaths | None = None
     request_extensions: RequestPaths | None = None
+    attribute_clauses: PropertyClauses | None = None
+    attribute_openings: dict = field(default_factory=dict)
     _all_turns: tuple = field(init=False, repr=False, compare=False)
     _turn_starts: tuple = field(init=False, repr=False, compare=False)
     _condition_starts: tuple = field(init=False, repr=False, compare=False)
@@ -228,7 +230,7 @@ class TrainedSelectionGraph:
         """从图内的角色和词形派生布局起点、字段位置和必要字段。"""
         all_turns = self.turns + self.nearby_turns + self.displayed_turns
         names, widths = defaultdict(list), defaultdict(set)
-        if (self.nearby_turns or self.property_clauses or self.directory_clauses
+        if (self.nearby_turns or self.property_clauses or self.directory_clauses or self.attribute_clauses
                 or self.request_paths or self.request_extensions or any(role == ANCHOR_NAME for items in
                                     chain(self.detail_turns.values(), self.compound_details.values())
                                     for _, _, parts, _ in items for role, _ in parts)):
@@ -333,7 +335,12 @@ class TrainedSelectionGraph:
             if request is not None:
                 return request
         if request is None and remaining and self.request_extensions is not None:
-            return self._match_paths(self.request_extensions, units, remaining)[0]
+            request, remaining = self._match_paths(self.request_extensions, units, remaining)
+            if request is not None:
+                return request
+        if request is None and remaining and self.attribute_clauses is not None:
+            read, _ = match_attribute_clauses(self, self.attribute_clauses, self.attribute_openings, units, remaining)
+            return self._property_request(read, units)
         return self._with_preferences(request, units, remaining)
 
     def _match_paths(self, paths, units, remaining):
@@ -381,11 +388,16 @@ class TrainedSelectionGraph:
     def _match_properties(self, clauses, units, remaining, *, allow_single=False):
         """把核验通过的分句和字段原序绑定到现役筛选请求。"""
         read, remaining = match_property_clauses(self, clauses, units, remaining, allow_single=allow_single)
+        return self._property_request(read, units), remaining
+
+    @staticmethod
+    def _property_request(read, units):
+        """按原始输入跨度构造字段义务及其图内读法。"""
         if read is None:
-            return None, remaining
+            return None
         (domain, subject, fields), spans, proof = read
         rule = _bound_rule(SelectionRule(DETAIL, domain, 0, 0, 0, fields, ()), units, spans)
-        return (SelectionRequest(rule, (), spans, proof, subject=subject) if rule is not None else None), remaining
+        return SelectionRequest(rule, (), spans, proof, subject=subject) if rule is not None else None
 
     def _match_candidates(self, units, candidates, remaining):
         """共享整轮读取预算，竞争与预算耗尽终止进一步尝试。"""
@@ -580,6 +592,12 @@ def read_selection_graph(path):
     directory_clauses = index_property_clauses(tuple(sorted(set(clause_keys + directory_keys))),
                                                tuple(sorted(set(clause_links + directory_links))), available) if (
                                                    directory_keys or directory_links) else None
+    attribute_keys = records.get("attribute_clause", ())
+    attribute_links = records.get("attribute_link", ())
+    attribute_openings = index_attribute_openings(records.get("attribute_opening", ()))
+    if not attribute_keys and (attribute_links or attribute_openings):
+        raise ValueError("属性问式增量缺少分句")
+    attribute_clauses = index_property_clauses(attribute_keys, attribute_links, available) if attribute_keys else None
     nearby_keys = records.get("nearby_turn", ())
     if any(key[:1] != (NEARBY_TURN,) for key in nearby_keys):
         raise ValueError("邻接筛选表包含其他义务")
@@ -608,7 +626,7 @@ def read_selection_graph(path):
     group_fields = {field for entries in chain(detail_turns.values(), compound_details.values())
                     for _, fields, _, _ in entries
                     if isinstance(fields, tuple) for field in fields}
-    for clauses in (property_clauses, directory_clauses):
+    for clauses in (property_clauses, directory_clauses, attribute_clauses):
         if clauses is not None:
             group_fields.update(clause.field for entries in clauses.starts.values() for clause in entries)
     if group_fields and not ({(DETAIL_UNKNOWN,), (DETAIL_FIELD_SEPARATOR,)}
@@ -631,4 +649,4 @@ def read_selection_graph(path):
                                  presentation, composed, turns, directory, detail_turns, typed_witnesses,
                                  frozenset(available), nearby_turns, displayed_turns, condition_turns,
                                  compound_details, property_clauses, tuple(dict.fromkeys((*extensions, *extended_groups))),
-                                 directory_clauses, request_paths, request_extensions)
+                                 directory_clauses, request_paths, request_extensions, attribute_clauses, attribute_openings)

@@ -49,7 +49,7 @@ SET_ENDINGS = tuple(sorted({units(particle + mark)
                             if particle or mark}, key=lambda word: (-len(word), word)))
 
 
-def _covered_fields(row, reply, catalog, names, previous=()):
+def _covered_fields(row, reply, catalog, names, previous=(), *, require_list=True):
     """从具名或紧邻唯一对象的请求和答复恢复有目录见证的字段。"""
     acts, raw = row["dialog_act"], row["content"]
     named = {(area, value) for act, area, slot, value in acts
@@ -72,7 +72,7 @@ def _covered_fields(row, reply, catalog, names, previous=()):
              for act, where, slot, value in acts)):
         return None
     slots = tuple(sorted(slot for _, slot in requests))
-    if not any(FIELD_IDS[slot] in TARGET_DOMAINS for slot in slots):
+    if require_list and not any(FIELD_IDS[slot] in TARGET_DOMAINS for slot in slots):
         return None
     line, checksum, properties = entry
     answers = {}

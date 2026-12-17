@@ -49,7 +49,7 @@ def _question(role, word):
     return _is_request(role, word) or (role == DETAIL_JOIN and any(unit in (63, 65311) for unit in word))
 
 
-def _align(raw, domain, name, required, lexicon, *, include_single=False, local_endings=False):
+def _align(raw, domain, name, required, lexicon, *, include_single=False, local_endings=False, require_list=True):
     """消费整轮原话，保持唯一来源和不竞争的字段原序。"""
     if not 1 <= len(raw) <= 180 or any(marker in raw for marker in SCOPE):
         return None
@@ -65,7 +65,8 @@ def _align(raw, domain, name, required, lexicon, *, include_single=False, local_
         if start == len(raw):
             scope = domain if ANCHOR_NAME in roles or DOMAIN_NAME in roles else 0
             if (len(fields) == len(required)
-                    and compound_detail_scope(roles, fields, scope, required, allow_single=include_single)
+                    and compound_detail_scope(roles, fields, scope, required, allow_single=include_single,
+                                              require_list=require_list)
                     and any(_question(PROPERTY if role in required else role, word)
                             for role, _, _, word in parts)):
                 matches.append((scope, fields, parts))
@@ -115,13 +116,17 @@ def _missing(slot, field, area, value, reply):
     return ()
 
 
-def observe(dialogues, graph, catalog, *, course_for=course, include_single=False, local_endings=False):
+def observe(dialogues, graph, catalog, *, course_for=course, include_single=False, local_endings=False,
+            require_list=True, leading_clauses=()):
     """收集原序布局、逐字段见证和区分不齐备的分母。"""
     names = {(domain, word): node for node, (domain, word) in graph.entities.items()}
     copies = Counter(word for _, word in graph.entities.values())
     names = {key: node for key, node in names.items() if copies[key[1]] == 1}
     catalog = {(domain, "".join(map(chr, word))): (line, checksum, values)
                for domain, word, line, checksum, values in catalog}
+    openings = defaultdict(list)
+    for word in leading_clauses:
+        openings[word[0]].append(word)
     courses, stats, observations, states = {}, Counter(), [], []
     for family, dialogue in sorted(dialogues.items()):
         messages = dialogue["messages"]
@@ -130,7 +135,7 @@ def observe(dialogues, graph, catalog, *, course_for=course, include_single=Fals
                 continue
             requests = {slot for act, _, slot, _ in item["dialog_act"] if act == "Request"}
             if (len(requests) < (1 if include_single else 2)
-                    or not any(FIELD_IDS.get(slot) in TARGET_DOMAINS for slot in requests)):
+                    or (require_list and not any(FIELD_IDS.get(slot) in TARGET_DOMAINS for slot in requests))):
                 continue
             stats["eligible"] += 1
             node = delivered(messages[turn - 1], names) if turn else 0
@@ -138,7 +143,7 @@ def observe(dialogues, graph, catalog, *, course_for=course, include_single=Fals
             if node:
                 before, word = graph.entities[node]
                 previous = AREA_NAMES[before], "".join(map(chr, word))
-            row = _covered_fields(item, reply, catalog, names, previous)
+            row = _covered_fields(item, reply, catalog, names, previous, require_list=require_list)
             if row is None:
                 stats["unbound"] += 1
                 continue
@@ -167,7 +172,7 @@ def observe(dialogues, graph, catalog, *, course_for=course, include_single=Fals
             if len(field_support) != len(slots):
                 stats["unverified"] += 1
                 continue
-            if not any(status and (not include_single or field in TARGET_DOMAINS)
+            if not any(status and (not (require_list and include_single) or field in TARGET_DOMAINS)
                        for field, (status, _) in field_support.items()):
                 stats["all_missing"] += 1
                 continue
@@ -177,11 +182,20 @@ def observe(dialogues, graph, catalog, *, course_for=course, include_single=Fals
             address = area, slots
             if address not in courses:
                 courses[address] = course_for(area, slots)
-            match = _align(raw, domain, named, frozenset(field_support), courses[address],
-                           include_single=include_single, local_endings=local_endings)
+            # 已获证开场保留独立的原话跨度。
+            prefix = max((word for word in openings.get(raw[:1], ()) if raw.startswith(word)),
+                         key=len, default="")
+            if prefix and named and raw.index(named) < len(prefix):
+                continue
+            match = _align(raw[len(prefix):], domain, named, frozenset(field_support), courses[address],
+                           include_single=include_single, local_endings=local_endings, require_list=require_list)
             if match is None:
                 continue
             scope, fields, parts = match
+            if prefix:
+                offset = len(prefix)
+                parts = ((OPENING, 0, offset, units(prefix)),
+                         *((role, left + offset, right + offset, word) for role, left, right, word in parts))
             source_role = next((role for role, *_ in parts if role in SOURCE_ROLES), 0)
             stats[f"aligned/{source_role}"] += 1
             stats["aligned_missing"] += any(status == 0 for status, _ in field_support.values())
