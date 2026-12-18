@@ -242,6 +242,36 @@ def match_attribute_clauses(graph, clauses, openings, units, remaining, *, subje
     return result, remaining
 
 
+def has_attribute_subject_prefix(graph, subjects, openings, units):
+    """识别已训练的唯一具名对象修饰或同轮引入前缀。"""
+    starts = [0]
+    if openings:
+        starts.extend(len(word) for word, _ in openings.get(units[0], ())
+                      if len(word) < len(units) and units[:len(word)] == word)
+    for start in starts:
+        if start >= len(units):
+            continue
+        for domain, _, cue, boundary, _ in subjects.introductions.get(units[start], ()):
+            name_start = start + len(cue)
+            if units[start:name_start] != cue:
+                continue
+            name_end, node = full_name(graph, units, name_start)
+            boundary_end = name_end + len(boundary)
+            if (node and graph.entities[node][0] == domain and boundary_end < len(units)
+                    and units[name_end:boundary_end] == boundary):
+                return True
+        name_end, node = full_name(graph, units, start)
+        if not node or name_end >= len(units):
+            continue
+        domain = graph.entities[node][0]
+        following = units[name_end]
+        for (subject_domain, _, first), choices in subjects.descriptions.items():
+            if subject_domain == domain and first == following and any(
+                    units[name_end:name_end + len(word)] == word for word, _ in choices):
+                return True
+    return False
+
+
 def index_attribute_openings(keys):
     """回读有边界的前置分句，恢复其整数图身份。"""
     starts = defaultdict(list)

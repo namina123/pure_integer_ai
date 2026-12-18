@@ -700,7 +700,7 @@ def test_attribute_clauses_reopen_only_delivered_object_across_restarts(tmp_path
         assert previous_selection(graph, memory, observation, request=graph.match(_units("地址？"))) is None
 
 
-def test_named_description_and_same_turn_introduction_reuse_the_bound_object(tmp_path):
+def test_named_description_and_same_turn_introduction_reuse_the_bound_object(tmp_path, monkeypatch):
     """同指部件保留原序，不能更换显式对象、跨域或授权引述。"""
     source = (7,) * 32
     entities = {1: (2, _units("甲旅店")), 2: (2, _units("乙旅店")), 3: (1, _units("丙园"))}
@@ -731,6 +731,17 @@ def test_named_description_and_same_turn_introduction_reuse_the_bound_object(tmp
     )
     described = "甲旅店这家旅店的地址？"
     introduced = "就去甲旅店吧，它的地址？"
+    original_match = trained_selection_graph.match_attribute_clauses
+    routes = []
+
+    def track_match(graph, clauses, openings, units, remaining, **kwargs):
+        routes.append(bool(kwargs.get("subjects")))
+        return original_match(graph, clauses, openings, units, remaining, **kwargs)
+
+    monkeypatch.setattr(trained_selection_graph, "match_attribute_clauses", track_match)
+    assert graph.match(_units(described)).subject == 1
+    assert routes == [True]
+    monkeypatch.setattr(trained_selection_graph, "match_attribute_clauses", original_match)
     for text, roles in ((described, (ANCHOR_NAME, SUBJECT_DESCRIPTION, PROPERTY, CLOSING)),
                         (introduced, (INTRODUCTION_CUE, ANCHOR_NAME, INTRODUCTION_BOUNDARY,
                                       REFERENCE, PROPERTY, CLOSING))):

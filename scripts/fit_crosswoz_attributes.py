@@ -38,11 +38,11 @@ def opening_candidates(grammar):
                          if len(clause) + len(boundary) <= MAX_PART_WIDTH}))
 
 
-def observations(dialogues, graph, catalog, candidates):
+def observations(dialogues, graph, catalog, candidates, *, carry_scalar=False):
     """分别记录开场与属性请求的位置，保留答复和目录证据。"""
     aligned, evidence, stats = observe(dialogues, graph, catalog, course_for=directory_course,
                                        include_single=True, local_endings=True, require_list=False,
-                                       leading_clauses=candidates)
+                                       leading_clauses=candidates, carry_scalar=carry_scalar)
     openings = frozenset(map(units, candidates))
     bodies, heads, groups, singles = [], [], [], []
     for *row, parts in aligned:

@@ -116,8 +116,29 @@ def _missing(slot, field, area, value, reply):
     return ()
 
 
+def scalar_previous(messages, turn, graph, catalog, names):
+    """由紧邻具名请求和真实属性答复恢复训练主体，保留字段见证。"""
+    if turn < 2:
+        return None
+    request, reply = messages[turn - 2:turn]
+    if (request["role"], reply["role"]) != ("usr", "sys"):
+        return None
+    row = _covered_fields(request, reply, catalog, names, require_list=False)
+    if row is None:
+        return None
+    area, _, node, name, _, _, slots, answers = row
+    if (any(FIELD_IDS[slot] in TARGET_DOMAINS or FIELD_IDS[slot] not in answers
+            or ((node, FIELD_IDS[slot]) not in graph.directory and (node, FIELD_IDS[slot]) not in graph.facts)
+            for slot in slots)
+            or any(act in DELIVERY_ACTS and where in AREAS and prop == "名称" and (where, value) != (area, name)
+                   for act, where, prop, value in reply["dialog_act"])
+            or delivered(reply, names) not in (0, node)):
+        return None
+    return row
+
+
 def observe(dialogues, graph, catalog, *, course_for=course, include_single=False, local_endings=False,
-            require_list=True, leading_clauses=(), aligner=_align):
+            require_list=True, leading_clauses=(), aligner=_align, carry_scalar=False):
     """收集原序布局、逐字段见证和区分不齐备的分母。"""
     names = {(domain, word): node for node, (domain, word) in graph.entities.items()}
     copies = Counter(word for _, word in graph.entities.values())
@@ -143,6 +164,11 @@ def observe(dialogues, graph, catalog, *, course_for=course, include_single=Fals
             if node:
                 before, word = graph.entities[node]
                 previous = AREA_NAMES[before], "".join(map(chr, word))
+            elif carry_scalar:
+                seed = scalar_previous(messages, turn, graph, catalog, names)
+                if seed is not None:
+                    previous = seed[0], seed[3]
+                    stats["scalar_previous"] += 1
             row = _covered_fields(item, reply, catalog, names, previous, require_list=require_list)
             if row is None:
                 stats["unbound"] += 1

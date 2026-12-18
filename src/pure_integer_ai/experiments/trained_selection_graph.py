@@ -21,7 +21,8 @@ from pure_integer_ai.experiments.trained_selection_details import (
     read_directory_value,
 )
 from pure_integer_ai.experiments.trained_selection_property_clauses import (
-    PropertyClauses, index_attribute_openings, index_property_clauses, match_attribute_clauses, match_property_clauses,
+    PropertyClauses, has_attribute_subject_prefix, index_attribute_openings, index_property_clauses,
+    match_attribute_clauses, match_property_clauses,
 )
 from pure_integer_ai.experiments.trained_selection_paths import (
     PATH_CHAIN, PATH_ROLES, REQUIRED, RequestPaths, index_request_paths, match_request_paths, preference_markers,
@@ -342,11 +343,22 @@ class TrainedSelectionGraph:
             request, remaining = self._match_paths(self.request_extensions, units, remaining)
             if request is not None:
                 return request
+        subject_prefix = False
+        if request is None and remaining and self.attribute_subjects is not None:
+            clauses, subjects = self.attribute_subjects
+            subject_prefix = has_attribute_subject_prefix(self, subjects, self.attribute_openings, units)
+            if subject_prefix:
+                read, remaining = match_attribute_clauses(
+                    self, clauses, self.attribute_openings, units, remaining, subjects=subjects)
+                if read is not None:
+                    return self._property_request(read, units)
+                if not remaining:
+                    return None
         if request is None and remaining and self.attribute_clauses is not None:
             read, remaining = match_attribute_clauses(self, self.attribute_clauses, self.attribute_openings, units, remaining)
             if read is not None:
                 return self._property_request(read, units)
-        if request is None and remaining and self.attribute_subjects is not None:
+        if request is None and remaining and self.attribute_subjects is not None and not subject_prefix:
             clauses, subjects = self.attribute_subjects
             read, _ = match_attribute_clauses(self, clauses, self.attribute_openings, units, remaining, subjects=subjects)
             return self._property_request(read, units)
